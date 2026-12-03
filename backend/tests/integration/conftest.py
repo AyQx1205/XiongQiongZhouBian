@@ -12,6 +12,7 @@
 import uuid
 from decimal import Decimal
 
+import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
@@ -22,6 +23,7 @@ from app.dependencies import get_db
 from app.main import app
 from app.models.product import Product, ProductStatus, Sku
 from app.models.user import User
+from app.services import payment as payment_module
 from app.services.auth import create_access_token, hash_password
 from app.services.inventory import init_stock
 from app.services.projection import StockProjection
@@ -145,3 +147,35 @@ async def trade(catalog, factory):
     """
     sku_id, product_id = catalog
     yield factory, product_id, sku_id
+
+
+@pytest.fixture
+def break_settlement(monkeypatch):
+    """让 `settle_stock` 对指定 SKU 失败，可控制失败次数。
+
+    用来造「订单停在 `PAYING`」这个真实中间态：结算的事务已经开了、
+    `PAID` 已写入未提交，此时 `UPDATE inventory` 失败 → 整笔回滚。
+    直接改 `inventory` 造不出这个状态——守恒 CHECK 会先把写入拦住
+    （`available + reserved + sold = total`），测的就变成 CHECK 了。
+
+    用法：
+    ```python
+    break_settlement              # 下一次结算失败
+    break_settlement["target"] = sku_id   # 只让这个 SKU 失败
+    break_settlement["failures"] = 2      # 失败两次
+    ```
+    """
+    real = payment_module.settle_stock
+    state: dict = {"calls": 0, "target": None, "failures": 1}
+
+    async def flaky(session, sku_id, qty):
+        state["calls"] += 1
+        target = state["target"]
+        should_fail = state["failures"] > 0 and (target is None or target == sku_id)
+        if should_fail:
+            state["failures"] -= 1
+            return payment_module.StockResult.INSUFFICIENT
+        return await real(session, sku_id, qty)
+
+    monkeypatch.setattr(payment_module, "settle_stock", flaky)
+    return state

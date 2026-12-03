@@ -22,6 +22,23 @@ def pay_headers(token: str, **extra: str) -> dict[str, str]:
     return {**auth(token), "Idempotency-Key": uuid.uuid4().hex, **extra}
 
 
+async def create_order(api, sku_id: uuid.UUID, token: str, qty: int = 3) -> str:
+    """下单并返回订单号。断言 201——下单失败的话后面的断言都没意义。"""
+    response = await api.post(
+        "/api/v1/orders", json=body(sku_id, qty), headers=pay_headers(token)
+    )
+    assert response.status_code == 201, response.text
+    return response.json()["order_no"]
+
+
+async def pay(api, order_no: str, token: str):
+    return await api.post(f"/api/v1/orders/{order_no}/pay", headers=auth(token))
+
+
+async def cancel(api, order_no: str, token: str):
+    return await api.post(f"/api/v1/orders/{order_no}/cancel", headers=auth(token))
+
+
 async def stock(factory, sku_id: uuid.UUID) -> tuple[int, int, int]:
     """`(available, reserved, sold)`，直接读表。
 
@@ -72,10 +89,10 @@ async def order_row(factory, order_no: str) -> dict:
 
 
 async def expire_order(factory, order_no: str, *, minutes: int = 1) -> None:
-    """把订单的 `expire_at` 推到过去，用来构造「点支付时已经超时」。
+    """把订单的 `expire_at` 推到过去，用来构造「已经超时未支付」。
 
     直接改表而不是等 15 分钟：用例里没有时间旅行的余地，而 `expire_at`
-    是判断过期唯一的依据。
+    是 `close_expired` 唯一的扫描条件。
     """
     async with factory() as session:
         await session.execute(
@@ -84,5 +101,23 @@ async def expire_order(factory, order_no: str, *, minutes: int = 1) -> None:
                 "WHERE order_no = :no"
             ),
             {"m": minutes, "no": order_no},
+        )
+        await session.commit()
+
+
+async def backdate_pay_deadline(factory, order_no: str, *, seconds: int = 5) -> None:
+    """把 `pay_deadline` 推到过去，构造「支付死线已过但订单还停在 PAYING」。
+
+    这个状态在真实系统里很常见：结算事务失败回滚，订单留在 `PAYING`，
+    等 `pay_timeout` 来救。用例不等 90 秒，直接改表——`pay_deadline` 是
+    `pay_timeout` 唯一的扫描条件。
+    """
+    async with factory() as session:
+        await session.execute(
+            text(
+                "UPDATE orders SET pay_deadline = NOW(3) - INTERVAL :s SECOND "
+                "WHERE order_no = :no"
+            ),
+            {"s": seconds, "no": order_no},
         )
         await session.commit()

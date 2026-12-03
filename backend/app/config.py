@@ -19,7 +19,17 @@ class Settings(BaseSettings):
     # 否则第一次跑 pytest 会因为「库不存在」而失败。
     test_database_url: str | None = None
     redis_url: str = "redis://localhost:6379/0"
-    rabbitmq_url: str = "amqp://guest:guest@localhost:5672/"
+    # 不用 guest：RabbitMQ 的 guest 默认只能 loopback 连接，容器网络里
+    # app 的来源 IP 不是 127.0.0.1，会被 broker 直接拒绝。统一用普通账号。
+    rabbitmq_url: str = "amqp://ecommerce:ecommerce@127.0.0.1:5672/"
+
+    # Celery（T12 定时扫描）
+    # 用 Redis 的 0 号库，业务缓存用 1 号库（见 .env 里的注释）：
+    # 两边都可能 FLUSHDB，同库会互相误伤。
+    # 不用 RabbitMQ 做 broker：那是 §7 业务事件的通道，语义是「不能丢」；
+    # Celery 这里只跑「10 秒扫一次」的幂等扫描，错过一次 10 秒后再说。
+    # 两类流量混进同一个 broker，outbox 积压时会把 beat 的调度饿死。
+    celery_broker_url: str = "redis://127.0.0.1:6379/0"
 
     # Security（T02 启用）
     secret_key: str = "insecure-dev-only"

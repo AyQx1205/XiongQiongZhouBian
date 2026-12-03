@@ -33,6 +33,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from enum import Enum
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -43,6 +44,18 @@ from app.services.inventory import StockResult, settle_stock
 from app.services.order import PAY_DEADLINE, OrderService
 
 logger = logging.getLogger(__name__)
+
+
+class PaymentStatus(str, Enum):
+    """网关对「这一笔付了没」的回答。
+
+    三态而不是布尔：`PENDING` 是「还没有终态」（用户没付完、银行在清算），
+    把它当失败会让一笔正在成功的支付被退掉库存。
+    """
+
+    SUCCESS = "success"
+    FAILED = "failed"
+    PENDING = "pending"
 
 
 class SettlementFailed(Exception):
@@ -78,7 +91,26 @@ class PaymentGateway:
         `amount` 现在没用上，但签名里必须留着：真实网关靠它做金额校验，
         少一个参数会让人以为「金额不需要核对」。
         """
+        return self.payment_id_for(order_no)
+
+    @staticmethod
+    def payment_id_for(order_no: str) -> str:
+        """桩的 `payment_id` 由订单号派生，`pay_timeout` 据此从订单反查网关。
+
+        真实网关不需要这样——`orders` 表会存 `payment_id`。桩为了不加一列，
+        把这个约定收在**一个**静态方法里，`charge` 和 `query` 都调它，
+        避免两处各拼一次字符串然后慢慢对不上。
+        """
         return f"stub-{order_no}"
+
+    async def query(self, payment_id: str) -> PaymentStatus:
+        """查支付结果。`pay_timeout` 靠它决定「重试结算」还是「退回 RESERVED」。
+
+        桩永远返回 SUCCESS：它的 `charge()` 语义就是「立即付款成功」。
+        但调用方**必须**把 FAILED / PENDING 都处理掉——只按 SUCCESS 写分支，
+        换成真实网关时会把「没付成」的订单一直卡在 `PAYING`。
+        """
+        return PaymentStatus.SUCCESS
 
 
 @dataclass

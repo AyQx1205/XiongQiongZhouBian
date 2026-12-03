@@ -7,6 +7,7 @@ alembic>=1.18,<2
 pydantic-settings>=2.13,<3
 pydantic[email]>=2.13,<3
 redis>=7.4,<8
+celery[redis]>=5.4,<6
 greenlet>=3.4,<4
 python-jose[cryptography]>=3.5,<4
 bcrypt>=5,<6

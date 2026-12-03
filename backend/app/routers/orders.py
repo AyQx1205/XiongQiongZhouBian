@@ -97,6 +97,32 @@ async def create_order(
 
 
 @router.post(
+    "/{order_no}/cancel",
+    response_model=OrderResponse,
+    responses={
+        409: {"description": "支付进行中（PAYMENT_IN_PROGRESS）/ 状态不可取消"},
+    },
+)
+async def cancel_order(
+    order_no: Annotated[str, Path(min_length=1, max_length=32)],
+    current_user: CurrentUser,
+    service: OrderServiceDep,
+) -> OrderResponse:
+    """取消订单：`RESERVED → CANCELLED` + 归还库存（同一事务）。
+
+    **已取消的订单再调返回 200，不是 409。** 网络抖动导致的重复请求、
+    用户在结果页连点两下，都不该看到「错误」；而库存也不会第二次归还
+    （`transition` 的 `WHERE state='RESERVED'` 就是幂等锚点）。
+
+    `PAYING` 取消返回 409 `PAYMENT_IN_PROGRESS`——`PAYING` 没有到
+    `CANCELLED` 的边（§5.1）。允许它就是「钱已扣、单已关」。
+    """
+    user_id = current_user.id
+    order = await service.cancel(order_no, user_id)
+    return OrderResponse.model_validate(order)
+
+
+@router.post(
     "/{order_no}/pay",
     response_model=OrderResponse,
     status_code=status.HTTP_200_OK,

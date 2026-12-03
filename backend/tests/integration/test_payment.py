@@ -16,54 +16,26 @@ import uuid
 from datetime import datetime
 from decimal import Decimal
 
-import pytest
 import pytest_asyncio
 from sqlalchemy import func, select
 
 from app.config import settings
 from app.models.order import Order, OrderState
 from app.models.product import Sku
-from app.services import payment as payment_module
 from app.services.inventory import init_stock
 from app.services.order import PAY_DEADLINE, release_order
 from app.services.projection import stock_key
 from tests.integration.helpers import (
-    auth,
-    body,
+    create_order,
     expire_order,
     order_row,
+    pay,
     pay_headers,
     stock,
 )
 from tests.invariants import assert_invariants
 
 # ── 夹具 ───────────────────────────────────────────────────────────────────
-
-
-@pytest.fixture
-def break_settlement(monkeypatch):
-    """让 `settle_stock` 对指定 SKU 失败（默认：无条件失败一次）。
-
-    用作验收⑥的注入点：结算的事务已经开了、`PAID` 已写入未提交，此时
-    `UPDATE inventory` 失败 → 整笔回滚 → 订单停在 `PAYING`。
-
-    返回一个 `calls` 计数器，用例可以据此断言「第一次失败、第二次成功」。
-    """
-    real = payment_module.settle_stock
-    state: dict = {"calls": 0, "target": None, "failures": 1}
-
-    async def flaky(session, sku_id, qty):
-        state["calls"] += 1
-        target = state["target"]
-        should_fail = state["failures"] > 0 and (target is None or target == sku_id)
-        if should_fail:
-            state["failures"] -= 1
-            return payment_module.StockResult.INSUFFICIENT
-        return await real(session, sku_id, qty)
-
-    monkeypatch.setattr(payment_module, "settle_stock", flaky)
-    return state
-
 
 @pytest_asyncio.fixture
 async def two_sku_order(api, catalog, buyers, factory):
@@ -109,18 +81,6 @@ async def two_sku_order(api, catalog, buyers, factory):
 
 
 # ── 小工具 ─────────────────────────────────────────────────────────────────
-
-
-async def create_order(api, sku_id, token, qty: int = 3) -> str:
-    response = await api.post(
-        "/api/v1/orders", json=body(sku_id, qty), headers=pay_headers(token)
-    )
-    assert response.status_code == 201, response.text
-    return response.json()["order_no"]
-
-
-async def pay(api, order_no: str, token: str):
-    return await api.post(f"/api/v1/orders/{order_no}/pay", headers=auth(token))
 
 
 async def callback(api, order_no: str, *, signature: str | None = None):

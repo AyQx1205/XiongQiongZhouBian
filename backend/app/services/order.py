@@ -168,6 +168,64 @@ class OrderService:
         )
         return result.rowcount == 1
 
+    # ── 取消 ───────────────────────────────────────────────────────────────
+
+    async def cancel(self, order_no: str, user_id: uuid.UUID) -> Order:
+        """用户取消：`RESERVED → CANCELLED` + 归还库存（同一事务）。
+
+        **幂等**：已经是 `CANCELLED` 直接返回，不再归还第二次库存。
+        重复归还是凭空造库存——比报错严重得多，而且守恒 CHECK 拦不住它
+        （`available + reserved + sold = total` 仍然成立，只是 `total`
+        被悄悄吹大了）。
+
+        `PAYING` 用锁定读判断，而不是「条件更新失败后再重查」：REPEATABLE
+        READ 下重查读到的是本事务的旧快照，会把「支付中」误报成「状态
+        不对」，客户端就不知道该等还是该重新下单。理由同
+        `PaymentService.start()`。
+        """
+        order = (
+            await self.session.execute(
+                select(Order)
+                .where(Order.order_no == order_no, Order.user_id == user_id)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+
+        if order is None:
+            raise NotFoundError("Order not found")
+
+        if order.state is OrderState.CANCELLED:
+            # 幂等成功。客户端重试（网络抖动、用户连点）不该看到 409。
+            return order
+
+        if order.state is OrderState.PAYING:
+            # §5.1：`PAYING` 没有到 `CANCELLED` 的边。允许它就是
+            # 「钱已扣、单已关」——这个项目里最不能出现的一种终态。
+            raise ConflictError(
+                "支付正在进行，无法取消", code="PAYMENT_IN_PROGRESS"
+            )
+
+        if order.state is not OrderState.RESERVED:
+            raise ConflictError(
+                f"订单状态为 {order.state.value}，不可取消",
+                code="ORDER_NOT_CANCELLABLE",
+                details={"state": order.state.value},
+            )
+
+        if not await release_order(
+            self.session,
+            order,
+            to_state=OrderState.CANCELLED,
+            projection=self.projection,
+        ):
+            # 行已被 `FOR UPDATE` 锁住，此分支不可达；留着防「假设破了
+            # 却继续往下跑」——真出现时宁可报错，也不要静默返回一个
+            # 状态没变的订单给客户端。
+            raise ConflictError("订单状态已变更", code="ORDER_STATE_CONFLICT")
+
+        order.state = OrderState.CANCELLED
+        return order
+
     # ── 预占（下单）────────────────────────────────────────────────────────
 
     async def reserve(
@@ -274,11 +332,16 @@ class OrderService:
         order.state = OrderState.RESERVED
 
         await self.session.flush()
-        self._schedule_projection([(sku_id, qty) for sku_id, qty, _ in priced])
+        self._schedule_projection([(sku_id, -qty) for sku_id, qty, _ in priced])
         return ReserveOutcome(order=order, created=True)
 
-    def _schedule_projection(self, deductions: list[tuple[uuid.UUID, int]]) -> None:
-        """把「提交后扣减投影」登记到当前 session。
+    def _schedule_projection(self, deltas: list[tuple[uuid.UUID, int]]) -> None:
+        """把「提交后更新投影」登记到当前 session。
+
+        `deltas` 是**带符号的**增量：扣减传负、归还传正。符号直接对应
+        `available` 的变化方向，调用方不需要记「这里是减还是加」——
+        归还库存时忘了翻符号会让投影反向漂移，而漂移只在下一次重建时
+        才暴露，那时已经过去很久了。
 
         **不能在事务里扣 Redis**：一旦事务回滚，Redis 已经少了，
         投影变为「偏低」→ 闸门会误拒有货的 SKU（§4.4.1 不变式的方向）。
@@ -287,9 +350,11 @@ class OrderService:
         """
         if self.projection is None:
             return
-        for sku_id, qty in deductions:
+        for sku_id, delta in deltas:
+            if delta == 0:  # pragma: no cover — 调用方不会传 0
+                continue
             register_after_commit(
-                self.session, partial(self.projection.project, sku_id, -qty)
+                self.session, partial(self.projection.project, sku_id, delta)
             )
 
     async def _price_items(
@@ -397,19 +462,33 @@ class OrderService:
 
 
 async def release_order(
-    session: AsyncSession, order: Order, *, to_state: OrderState
+    session: AsyncSession,
+    order: Order,
+    *,
+    to_state: OrderState,
+    projection: StockProjection | None = None,
 ) -> bool:
-    """取消 / 超时关单：状态迁移 + 归还库存，同一事务（§4.5）。"""
-    service = OrderService(session)
+    """取消 / 超时关单：状态迁移 + 归还库存，同一事务（§4.5）。
+
+    返回 False 表示订单已不在 `RESERVED`（被别的流程处理过），**此时没有
+    改任何库存**——幂等的锚点就是这个条件更新的 affected rows。
+
+    `projection` 必须传：归还库存让 `available` **变大**，不更新投影就会
+    出现 `Redis < MySQL.available`，直接把不变式 ④ 打破，闸门开始误拒
+    有货的 SKU。注册的是提交后回调，回滚时自动丢弃（同 `reserve()`）。
+    """
+    service = OrderService(session, projection)
     if not await service.transition(order.order_no, OrderState.RESERVED, to_state):
         return False
     # 与 `reserve()` 相同的加锁顺序：多 SKU 的库存行必须按 `sku_id` 升序
     # 更新，否则两个订单交叉持有 SKU 时会环等待（A 等 B 的 SKU2、
     # B 等 A 的 SKU1），表现为偶发死锁——只在多 SKU 订单上出现。
-    for item in sorted(order.items, key=lambda i: str(i.sku_id)):
+    items = sorted(order.items, key=lambda i: str(i.sku_id))
+    for item in items:
         result = await release_stock(session, item.sku_id, item.qty)
         if result is not StockResult.OK:
             raise InvalidTransition(
                 f"订单 {order.order_no} 归还库存失败：{result}"
             )
+    service._schedule_projection([(item.sku_id, item.qty) for item in items])
     return True
