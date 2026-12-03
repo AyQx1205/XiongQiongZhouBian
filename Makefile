@@ -1,15 +1,92 @@
-.PHONY: up down logs ps restart clean
+.PHONY: setup env db-init dev migrate migrate-down revision \
+        test test-unit test-integration lint fmt \
+        worker beat task-close-expired mq \
+        up down logs ps clean
 
-# ─── Infrastructure ──────────────────────────────────────
+# 优先用项目内虚拟环境的解释器：直接 `python` 在 Windows 上容易命中
+# 系统 Python（依赖没装），报错信息还很难懂。
+PY_WIN := ../.venv/Scripts/python.exe
+PY_NIX := ../.venv/bin/python
+PY := $(if $(wildcard backend/$(PY_WIN)),$(PY_WIN),$(PY_NIX))
+
+# ─── 本机开发（默认路径）─────────────────────────────────
+
+setup: env
+	python -m venv .venv
+	.venv/Scripts/python.exe -m pip install -q --upgrade pip
+	.venv/Scripts/python.exe -m pip install -q -r backend/requirements.txt
+	@echo "venv 就绪。下一步：编辑 backend/.env 填写 MySQL 密码，然后 make db-init"
+
+env:
+	@test -f backend/.env || cp backend/.env.example backend/.env
+
+# 建 ecommerce / ecommerce_test 两个库（alembic 只建表不建库）
+db-init:
+	cd backend && $(PY) -m scripts.init_db
+
+dev:
+	cd backend && $(PY) -m uvicorn app.main:app --reload --port 8000
+
+# ─── Migrations ──────────────────────────────────────────
+
+migrate:
+	cd backend && $(PY) -m alembic upgrade head
+
+migrate-down:
+	cd backend && $(PY) -m alembic downgrade -1
+
+revision:
+	cd backend && $(PY) -m alembic revision --autogenerate -m "$(m)"
+
+# ─── Tests ───────────────────────────────────────────────
+
+test:
+	cd backend && $(PY) -m pytest -q
+
+test-unit:
+	cd backend && $(PY) -m pytest tests/unit -v
+
+test-integration:
+	cd backend && $(PY) -m pytest tests/integration -v
+
+lint:
+	cd backend && $(PY) -m ruff check .
+
+fmt:
+	cd backend && $(PY) -m ruff format .
+
+# ─── Celery（T12 定时任务：超时关单 / 支付超时）──────────────
+# 本机要开两个终端：一个 worker（干活）、一个 beat（每 10s 派活）。
+# 只开 beat 不开 worker，任务会堆在 broker 里不动。
+#
+# Windows 上不接受默认的 prefork pool（billiard 会报
+# "not enough values to unpack"），统一用 solo。定时扫描本来就不吃并发，
+# 单进程串行反而让日志更好读。
+worker:
+	cd backend && $(PY) -m celery -A app.tasks.celery_app worker \
+		--loglevel=info --pool=solo
+
+beat:
+	cd backend && $(PY) -m celery -A app.tasks.celery_app beat --loglevel=info
+
+# 手工触发一轮（不依赖 beat），排查时用
+task-close-expired:
+	cd backend && $(PY) -c "import asyncio; \
+from app.tasks.close_expired import close_expired; \
+print(asyncio.run(close_expired()))"
+
+# ─── Docker（可选：端口转发正常时再用）────────────────────
+
+# 只起 RabbitMQ 一个容器。本机跑 MySQL/Redis 时，这是唯一需要容器的中间件。
+# 管理 UI：http://127.0.0.1:15672 （账号见根 .env 的 RABBITMQ_USER/PASSWORD）
+mq:
+	docker compose up -d --wait rabbitmq
 
 up:
-	docker compose up -d
+	docker compose up -d --wait
 
 down:
 	docker compose down
-
-restart:
-	docker compose restart
 
 logs:
 	docker compose logs -f
@@ -17,42 +94,5 @@ logs:
 ps:
 	docker compose ps
 
-# Зупинити і видалити всі volumes (clean slate)
 clean:
 	docker compose down -v
-
-# ─── Dev servers ─────────────────────────────────────────
-
-dev-user:
-	cd services/user-service && uvicorn app.main:app --reload --port 8001
-
-dev-product:
-	cd services/product-service && uvicorn app.main:app --reload --port 8002
-
-dev-order:
-	cd services/order-service && uvicorn app.main:app --reload --port 8003
-
-# ─── Migrations ──────────────────────────────────────────
-
-migrate-user:
-	cd services/user-service && alembic upgrade head
-
-migrate-product:
-	cd services/product-service && alembic upgrade head
-
-migrate-order:
-	cd services/order-service && alembic upgrade head
-
-# ─── Tests ───────────────────────────────────────────────
-
-test-user:
-	cd services/user-service && pytest
-
-test-unit:
-	cd services/user-service && pytest tests/unit -v
-
-test-integration:
-	cd services/user-service && pytest tests/integration -v
-
-test-cov:
-	cd services/user-service && pytest --cov=app --cov-report=html --cov-fail-under=80

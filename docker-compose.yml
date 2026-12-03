@@ -1,150 +1,218 @@
+name: ecommerce-platform
+
+# 6 个容器：mysql / redis / rabbitmq / app / celery-worker / celery-beat
+# 基础设施一次到位（§10），后续阶段只加应用容器，不再动这里。
+#
+# 所有宿主端口都绑 127.0.0.1：本机可连，公网不可达。
+
+# 应用类容器的共用环境：app / celery-worker / celery-beat 必须看到同一个
+# 数据库和同一个 broker，逐个复制 9 行环境变量只会让它们慢慢分叉。
+x-app-env: &app-env
+  DATABASE_URL: mysql+asyncmy://${MYSQL_USER:-ecommerce}:${MYSQL_PASSWORD:-ecommerce}@mysql:3306/${MYSQL_DATABASE:-ecommerce}?charset=utf8mb4
+  # 业务缓存用 1 号库、Celery broker 用 0 号库：两边都可能 FLUSHDB，
+  # 同库会互相误伤（.env 里一直是这个分工，这里跟它对齐）
+  REDIS_URL: redis://redis:6379/1
+  CELERY_BROKER_URL: redis://redis:6379/0
+  RABBITMQ_URL: amqp://${RABBITMQ_USER:-ecommerce}:${RABBITMQ_PASSWORD:-ecommerce}@rabbitmq:5672/
+  SECRET_KEY: ${SECRET_KEY:-local-dev-secret-key}
+  DEBUG: "true"
+  TZ: Asia/Shanghai
+
+# json-file 不设上限会一直长：celery beat 每 10s 一行、worker 每个任务两行，
+# 挂一周就是几百 MB。10m × 3 个文件封顶，排查时也够看。
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
 
-  # ─── Databases ───────────────────────────────────────────
-
-  postgres-users:
-    image: postgres:16-alpine
+  # ─── MySQL 8.0（唯一数据库，承载全部 11 张表）────────────
+  mysql:
+    image: mysql:8.0
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_0900_ai_ci
+      - --default-time-zone=+08:00
+      # T06 要用慢查询日志定位全表扫描
+      - --slow-query-log=ON
+      - --long-query-time=0.1
+      - --max-connections=500
     environment:
-      POSTGRES_DB: users_db
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-root}
+      MYSQL_DATABASE: ${MYSQL_DATABASE:-ecommerce}
+      MYSQL_USER: ${MYSQL_USER:-ecommerce}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-ecommerce}
+      TZ: Asia/Shanghai
     ports:
-      - "5432:5432"
+      - "127.0.0.1:3306:3306"
     volumes:
-      - postgres_users_data:/var/lib/postgresql/data
+      - mysql_data:/var/lib/mysql
+      - ./infrastructure/mysql/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      # 带密码认证，避免「临时 server 已起但还没初始化完」时误判 healthy
+      test:
+        ["CMD-SHELL", "mysqladmin ping -h127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
       interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+    logging: *logging
 
-  postgres-products:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_DB: products_db
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
-    ports:
-      - "5433:5432"
-    volumes:
-      - postgres_products_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
-
-  postgres-orders:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_DB: orders_db
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
-    ports:
-      - "5434:5432"
-    volumes:
-      - postgres_orders_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
-
-  postgres-payments:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_DB: payments_db
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
-    ports:
-      - "5435:5432"
-    volumes:
-      - postgres_payments_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
-
-  postgres-delivery:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_DB: delivery_db
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
-    ports:
-      - "5436:5432"
-    volumes:
-      - postgres_delivery_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
-      interval: 5s
-      timeout: 5s
-      retries: 5
-
-  # ─── Redis ───────────────────────────────────────────────
-
+  # ─── Redis（库存闸门投影 + 商品缓存 + Celery broker）────
   redis:
     image: redis:7-alpine
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --maxmemory
+      - 256mb
+      # 只淘汰带 TTL 的 Key（商品缓存）。
+      # stock:* 没有 TTL，不会因内存压力被淘汰——闸门要么有值要么 fail-open，不会被淘汰成脏数据。
+      - --maxmemory-policy
+      - volatile-lru
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     volumes:
       - redis_data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
-      timeout: 5s
+      timeout: 3s
       retries: 5
+    restart: unless-stopped
+    logging: *logging
 
-  # ─── RabbitMQ ────────────────────────────────────────────
-
+  # ─── RabbitMQ（T13 outbox 的投递目标）────────────────────
   rabbitmq:
-    image: rabbitmq:3.13-management-alpine
+    # 钉 4.1 而不是 3.13：3.13 的社区支持在 2025-06 结束，留个 EOL 版本在
+    # 编排文件里，半年后没人敢动。用 debian 变体而不是 -alpine：4.x 的
+    # `-management-alpine` 并非每个 minor 都发，`-management` 则一定在。
+    #
+    # 走内网镜像/改版本时不动这个文件，在 .env 里设 RABBITMQ_IMAGE 即可。
+    image: ${RABBITMQ_IMAGE:-rabbitmq:4.1-management}
+    # 必须固定 hostname。RabbitMQ 的节点名是 rabbit@<hostname>，默认取容器
+    # 随机 hostname：容器一重建，新节点就会在同一个数据卷里发现
+    # rabbit@<旧随机串> 的残留，报 "node not found" 或者数据「消失」。
+    hostname: rabbitmq
     environment:
-      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-guest}
-      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-guest}
+      # 不用内置的 guest：guest 默认只允许 loopback 连接，容器网络里 app
+      # 的 IP 不是 127.0.0.1，会被直接拒绝。显式建一个普通用户，
+      # 顺带把「生产不能留 guest」这件事在本地就养成习惯。
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-ecommerce}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-ecommerce}
+      TZ: Asia/Shanghai
     ports:
-      - "5672:5672"    # AMQP protocol
-      - "15672:15672"  # Management UI
+      - "127.0.0.1:5672:5672"    # AMQP
+      - "127.0.0.1:15672:15672"  # 管理 UI，仅本机
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
+    ulimits:
+      # 每个连接至少吃一个 fd，官方建议 65536。容器默认的 1024 在两个
+      # 消费者 + 管理 UI 就能撞到 "too many open files"，报错还很不直观。
+      nofile:
+        soft: 65536
+        hard: 65536
     healthcheck:
-      test: ["CMD", "rabbitmq-diagnostics", "ping"]
+      # 不能用 `nc -z 5672`：端口通了不代表 AMQP 就绪（Erlang 起来后还要
+      # 等 rabbit app 启动）。diagnostics ping 会真的问一次节点在不在。
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 10s
       timeout: 10s
-      retries: 5
+      retries: 6
+      start_period: 30s
+    restart: unless-stopped
+    logging: *logging
 
-  # ─── Services ────────────────────────────────────────────
-
-  user-service:
+  # ─── 应用（模块化单体）─────────────────────────────────
+  app:
     build:
-      context: ./services/user-service
+      context: ./backend
       dockerfile: Dockerfile
     ports:
-      - "8001:8001"
-    environment:
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres-users:5432/users_db
-      REDIS_URL: redis://redis:6379
-      SECRET_KEY: ${SECRET_KEY:-local-dev-secret-key}
-      DEBUG: "true"
+      - "127.0.0.1:8000:8000"
+    environment: *app-env
     depends_on:
-      postgres-users:
+      mysql:
         condition: service_healthy
       redis:
         condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8001/health"]
+      # 探 /health/ready 而不是 /health：容器 healthy 意味着 MySQL + Redis 真的连上了
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    # 收到 SIGTERM 后要给 uvicorn 时间把在途请求处理完，直接 kill 会让
+    # 已经扣了库存的请求拿不到响应
+    stop_grace_period: 20s
+    restart: unless-stopped
+    logging: *logging
+
+  # ─── Celery worker（T12 定时任务的执行体）─────────────────
+  # 和 app 用同一个镜像，只换 command。不重复 build，也不用维护两份依赖。
+  celery-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command:
+      ["celery", "-A", "app.tasks.celery_app", "worker",
+       "--loglevel=info", "--concurrency=2"]
+    environment: *app-env
+    # init 让 PID 1 是一个真正的 reaper：prefork 子进程退出后如果没人收尸，
+    # worker 会慢慢攒僵尸进程
+    init: true
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      # T13 起 worker 还要消费 RabbitMQ 上的订单事件
+      rabbitmq:
+        condition: service_healthy
+    healthcheck:
+      # inspect ping 会真的发一个控制消息给 worker；比 pgrep 可靠——
+      # 进程在但消费不到消息（比如 broker 连错了库）时只有它能发现
+      test:
+        ["CMD-SHELL",
+         "celery -A app.tasks.celery_app inspect ping -d celery@$$HOSTNAME"]
       interval: 30s
       timeout: 10s
       retries: 3
-      start_period: 10s
+      start_period: 30s
+    # 一个正在跑的任务被打断，订单就会卡在 PAYING 里等下一轮兜底
+    stop_grace_period: 60s
+    restart: unless-stopped
+    logging: *logging
+
+  # ─── Celery beat（每 10s 触发一轮扫描）───────────────────
+  # beat 必须**只有一份**：两个 beat 会把同一批任务调度两次。
+  # 任务本身幂等（条件更新兜底），但重复调度会让扫描量翻倍。
+  celery-beat:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command:
+      ["celery", "-A", "app.tasks.celery_app", "beat", "--loglevel=info"]
+    environment: *app-env
+    init: true
+    depends_on:
+      redis:
+        condition: service_healthy
+      celery-worker:
+        condition: service_started
+    restart: unless-stopped
+    logging: *logging
 
 volumes:
-  postgres_users_data:
-  postgres_products_data:
-  postgres_orders_data:
-  postgres_payments_data:
-  postgres_delivery_data:
+  mysql_data:
   redis_data:
+  # 不挂这个卷，容器重启后队列、交换机、绑定关系全部重建；未消费的消息
+  # 由 durable 属性决定的「消息本体」也会丢
   rabbitmq_data:
-
