@@ -1,0 +1,415 @@
+"""订单状态机与预占事务。
+
+两个必须守住的点：
+
+1. **状态迁移只能走 `transition()`**。条件更新把「判断当前状态」与「改成新状态」
+   合并为一次原子操作；先查后改在并发下会出现两个流程都读到 `RESERVED`
+   然后各自迁移的窗口。
+2. **`PAYING` 没有到 `CANCELLED` 的边**。允许它会出现「钱已扣、单已关」——
+   这是整个状态机里唯一一条一旦写错就很难靠测试发现、但线上必然出事故的边。
+"""
+
+import logging
+import secrets
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from decimal import Decimal
+from functools import partial
+
+from sqlalchemy import func, select, update
+from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.exceptions import BadRequestError, ConflictError, NotFoundError
+from app.database import register_after_commit
+from app.models.infra import IdempotencyKey
+from app.models.inventory import Inventory
+from app.models.order import Order, OrderItem, OrderState
+from app.models.product import Product, ProductStatus, Sku
+from app.services.inventory import StockResult, release_stock, reserve_stock
+from app.services.projection import StockProjection
+
+logger = logging.getLogger(__name__)
+
+# 订单有效期 / 支付死线（§5.2：pay_deadline 必须显著小于 expire_at）
+ORDER_TTL = timedelta(minutes=15)
+PAY_DEADLINE = timedelta(seconds=90)
+
+
+class InvalidTransition(Exception):
+    """非法状态迁移。用异常而不是 assert —— `python -O` 会把 assert 整个移除。"""
+
+
+# 唯一的合法边集合（§5.1）
+VALID_TRANSITIONS: dict[OrderState, set[OrderState]] = {
+    OrderState.CREATED: {OrderState.RESERVED, OrderState.REJECTED},
+    OrderState.RESERVED: {OrderState.PAYING, OrderState.CANCELLED},
+    OrderState.PAYING: {OrderState.PAID, OrderState.RESERVED},
+    OrderState.PAID: {OrderState.FULFILLED},
+    OrderState.FULFILLED: {OrderState.COMPLETED},
+    OrderState.COMPLETED: set(),
+    OrderState.CANCELLED: set(),
+    OrderState.REJECTED: set(),
+}
+
+
+class InsufficientStock(Exception):
+    def __init__(
+        self, sku_id: uuid.UUID, available: int, *, order_no: str | None = None
+    ) -> None:
+        super().__init__(f"SKU {sku_id} 可用库存不足（{available}）")
+        self.sku_id = sku_id
+        self.available = available
+        # 留痕成功后回填：接口层要把它放进 409 的 details，
+        # 否则用户投诉「我明明点到了」时客服手里没有任何单号可查。
+        self.order_no = order_no
+
+
+@dataclass
+class ReserveOutcome:
+    order: Order
+    created: bool  # False 表示命中幂等键，返回的是原订单
+
+
+def generate_order_no() -> str:
+    """`yyyyMMddHHmmss` + 10 位随机 hex：时间有序便于排查，随机位防碰撞。"""
+    return f"{datetime.now():%Y%m%d%H%M%S}{secrets.token_hex(5)}"
+
+
+def _mysql_error_code(exc: Exception) -> int | None:
+    orig = getattr(exc, "orig", None)
+    args = getattr(orig, "args", None)
+    return args[0] if args and isinstance(args[0], int) else None
+
+
+def _is_duplicate_idempotency_key(exc: IntegrityError) -> bool:
+    """只把「幂等键冲突」当成幂等成功，其它唯一键冲突照抛。
+
+    订单主键（order_no）也可能冲突，把它当成幂等成功会让用户拿到一个
+    别的订单号——必须区分。
+    """
+    if _mysql_error_code(exc) != 1062:
+        return False
+    return "idempotency_keys" in str(exc.orig)
+
+
+def _is_deadlock(exc: OperationalError) -> bool:
+    return _mysql_error_code(exc) in (1213, 1205)
+
+
+class OrderService:
+    def __init__(
+        self,
+        session: AsyncSession,
+        projection: StockProjection | None = None,
+    ) -> None:
+        self.session = session
+        # 投影是可选的：T07 的单元/集成测试直接构造 service 时不关心 Redis，
+        # 传 None 就退化成「只写 MySQL」，正好也是 §4.4 允许的降级形态。
+        self.projection = projection
+
+    # ── 查询 ───────────────────────────────────────────────────────────────
+
+    async def get_for_user(self, order_no: str, user_id: uuid.UUID) -> Order:
+        """按 (订单号, 用户) 查。他人的订单返回 404 而不是 403。
+
+        403 等于承认「这个订单号存在」，攻击者可以靠状态码差异枚举出
+        系统里有哪些订单。404 把「不存在」和「不是你的」压成同一个结果。
+        """
+        order = await self.session.scalar(
+            select(Order).where(
+                Order.order_no == order_no, Order.user_id == user_id
+            )
+        )
+        if order is None:
+            raise NotFoundError("Order not found")
+        return order
+
+    async def list_for_user(
+        self, user_id: uuid.UUID, *, page: int, size: int
+    ) -> tuple[list[Order], int]:
+        """「我的订单」：按 `created_at DESC` 分页。
+
+        `order_no` 是显式的第二排序键。只按 `created_at` 排时，
+        同毫秒创建的多个订单在不同页之间的相对顺序由 MySQL 决定，
+        翻页会出现「第 1 页和第 2 页都有它」。代价是一次 filesort，
+        但排序范围被 `user_id` 限定在单个用户的订单内，量级可控。
+        """
+        total = await self.session.scalar(
+            select(func.count()).select_from(Order).where(Order.user_id == user_id)
+        )
+        rows = await self.session.scalars(
+            select(Order)
+            .where(Order.user_id == user_id)
+            .order_by(Order.created_at.desc(), Order.order_no.desc())
+            .limit(size)
+            .offset((page - 1) * size)
+        )
+        return list(rows.all()), int(total or 0)
+
+    # ── 状态机 ─────────────────────────────────────────────────────────────
+
+    async def transition(
+        self,
+        order_no: str,
+        from_state: OrderState,
+        to_state: OrderState,
+        **extra_values,
+    ) -> bool:
+        """条件更新迁移。返回 False 表示当前状态不是 `from_state`（已被处理）。"""
+        if to_state not in VALID_TRANSITIONS.get(from_state, set()):
+            raise InvalidTransition(f"{from_state} -> {to_state}")
+
+        result = await self.session.execute(
+            update(Order)
+            .where(Order.order_no == order_no, Order.state == from_state)
+            .values(state=to_state, updated_at=func.now(3), **extra_values)
+        )
+        return result.rowcount == 1
+
+    # ── 预占（下单）────────────────────────────────────────────────────────
+
+    async def reserve(
+        self,
+        *,
+        user_id: uuid.UUID,
+        items: list[tuple[uuid.UUID, int]],
+        idem_key: str,
+    ) -> ReserveOutcome:
+        """完整预占事务（§4.2）。
+
+        调用方不需要管事务：成功路径的提交由 `get_db` 统一收口，失败路径
+        在这里回滚并另起事务记录 `REJECTED`。
+        """
+        if not items:
+            raise BadRequestError("订单至少需要一个 SKU", code="EMPTY_ORDER")
+
+        for attempt in range(2):
+            try:
+                return await self._reserve_once(user_id, items, idem_key)
+            except IntegrityError as exc:
+                if not _is_duplicate_idempotency_key(exc):
+                    raise
+                await self.session.rollback()
+                return await self._replay(user_id, idem_key)
+            except InsufficientStock as exc:
+                await self.session.rollback()
+                # 拒绝也要留痕（§4.3）：用户投诉「我明明点到了」时能查到原因。
+                # 但闸门拒绝的请求不落库——那在 HTTP 层就已经被挡掉了。
+                exc.order_no = await self._record_rejected(user_id, items, idem_key)
+                raise
+            except OperationalError as exc:
+                if not _is_deadlock(exc):
+                    raise
+                await self.session.rollback()
+                if attempt == 1:
+                    # 重试一次仍死锁 → 让客户端重试，而不是无限占着连接
+                    raise ConflictError(
+                        "系统繁忙，请重试", code="RETRY_LATER"
+                    ) from exc
+                logger.warning("deadlock on reserve, retrying once")
+
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    async def _reserve_once(
+        self,
+        user_id: uuid.UUID,
+        items: list[tuple[uuid.UUID, int]],
+        idem_key: str,
+    ) -> ReserveOutcome:
+        order_no = generate_order_no()
+
+        # 1. 幂等兜底：唯一键冲突会在 flush 时抛 IntegrityError
+        self.session.add(
+            IdempotencyKey(user_id=user_id, idem_key=idem_key, order_no=order_no)
+        )
+        await self.session.flush()
+
+        # 2. 价格快照 + 在售校验
+        priced = await self._price_items(items)
+        amount_total = sum(
+            (price * qty for _, qty, price in priced), Decimal("0.00")
+        )
+
+        now = datetime.now()
+        order = Order(
+            order_no=order_no,
+            user_id=user_id,
+            state=OrderState.CREATED,
+            amount_total=amount_total,
+            expire_at=now + ORDER_TTL,
+            created_at=now,
+            updated_at=now,
+            items=[
+                OrderItem(order_no=order_no, sku_id=sku_id, qty=qty, price=price)
+                for sku_id, qty, price in priced
+            ],
+        )
+        self.session.add(order)
+        await self.session.flush()
+
+        # 3. 逐 SKU 扣减。**必须按 sku_id 升序**：两个订单交叉持有 SKU 锁时，
+        #    固定顺序能避免循环等待（死锁）。
+        for sku_id, qty, _ in priced:
+            result = await reserve_stock(self.session, sku_id, qty)
+            if result is StockResult.MISSING:
+                # 没开售不是「抢不到」，是配置错误 —— 不落 REJECTED（§3.4）
+                raise NotFoundError(
+                    f"SKU {sku_id} 未开售", code="SKU_NOT_ON_SALE"
+                )
+            if result is not StockResult.OK:
+                available = await self.session.scalar(
+                    select(Inventory.available).where(Inventory.sku_id == sku_id)
+                )
+                raise InsufficientStock(sku_id, available or 0)
+
+        # 4. CREATED → RESERVED
+        if not await self.transition(order_no, OrderState.CREATED, OrderState.RESERVED):
+            raise ConflictError("订单状态已变更", code="ORDER_STATE_CONFLICT")
+
+        # 与刚执行的 UPDATE 对齐。`transition` 走的是 Core UPDATE，ORM 实例
+        # 上的 `state` 是否被同步取决于 `synchronize_session` 的推断结果；
+        # 直接赋成同一个值，比 `refresh()` 省一次 SELECT——这是下单热路径。
+        order.state = OrderState.RESERVED
+
+        await self.session.flush()
+        self._schedule_projection([(sku_id, qty) for sku_id, qty, _ in priced])
+        return ReserveOutcome(order=order, created=True)
+
+    def _schedule_projection(self, deductions: list[tuple[uuid.UUID, int]]) -> None:
+        """把「提交后扣减投影」登记到当前 session。
+
+        **不能在事务里扣 Redis**：一旦事务回滚，Redis 已经少了，
+        投影变为「偏低」→ 闸门会误拒有货的 SKU（§4.4.1 不变式的方向）。
+        登记成回调后，只有 commit 成功才会执行，最坏情况是进程崩溃导致
+        投影没扣 → 偏高 → 只多打几次 DB，由重建/对账收敛。
+        """
+        if self.projection is None:
+            return
+        for sku_id, qty in deductions:
+            register_after_commit(
+                self.session, partial(self.projection.project, sku_id, -qty)
+            )
+
+    async def _price_items(
+        self, items: list[tuple[uuid.UUID, int]]
+    ) -> list[tuple[uuid.UUID, int, Decimal]]:
+        """读价格并校验商品在售。
+
+        按 sku_id 排序返回，让后面扣库存的顺序与参数顺序无关——这是防死锁的
+        前提：两个请求即使传参顺序相反，也会以同一顺序加锁。
+        """
+        ordered = sorted(items, key=lambda pair: str(pair[0]))
+        for _, qty in ordered:
+            if qty <= 0:
+                raise BadRequestError("数量必须为正", code="INVALID_QTY")
+
+        sku_ids = [sku_id for sku_id, _ in ordered]
+        rows = (
+            await self.session.execute(
+                select(Sku.id, Sku.price, Product.status)
+                .join(Product, Sku.product_id == Product.id)
+                .where(Sku.id.in_(sku_ids))
+            )
+        ).all()
+
+        price_map = {row[0]: (row[1], row[2]) for row in rows}
+        priced: list[tuple[uuid.UUID, int, Decimal]] = []
+        for sku_id, qty in ordered:
+            if sku_id not in price_map:
+                raise NotFoundError(f"SKU {sku_id} 不存在", code="SKU_NOT_FOUND")
+            price, status = price_map[sku_id]
+            if status is not ProductStatus.ON_SALE:
+                # 下架的商品不可下单（T04 验收②）
+                raise BadRequestError(
+                    "商品已下架，无法下单", code="PRODUCT_NOT_ON_SALE"
+                )
+            priced.append((sku_id, qty, price))
+        return priced
+
+    async def _replay(self, user_id: uuid.UUID, idem_key: str) -> ReserveOutcome:
+        """幂等键命中：返回原订单，不重复扣库存。"""
+        row = await self.session.get(IdempotencyKey, (user_id, idem_key))
+        if row is None:
+            # 极罕见：冲突来自并发事务未提交，回滚后查不到。让调用方重试
+            raise ConflictError("幂等键冲突但记录不可见，请重试", code="RETRY_LATER")
+
+        order = await self.session.get(Order, row.order_no)
+        if order is None:  # pragma: no cover — 外键缺失意味着数据被手工删过
+            raise ConflictError("原订单不存在", code="ORDER_MISSING")
+        return ReserveOutcome(order=order, created=False)
+
+    async def _record_rejected(
+        self,
+        user_id: uuid.UUID,
+        items: list[tuple[uuid.UUID, int]],
+        idem_key: str,
+    ) -> str | None:
+        """库存不足的留痕（独立事务，不碰 inventory）。返回订单号供接口层返回。
+
+        这里不再做在售校验：能走到这一步说明前面的校验已经通过了，
+        重复校验只会让「为什么没抢到」的排查多一个可能原因。
+
+        幂等：同一个键重复提交（用户在售罄页反复点）时直接返回已有订单号，
+        不再插一条新的 REJECTED——否则每点一次就多一条垃圾订单。
+        """
+        try:
+            existing = await self.session.get(IdempotencyKey, (user_id, idem_key))
+            if existing is not None:
+                return existing.order_no
+
+            priced = await self._price_items(items)
+            order_no = generate_order_no()
+            now = datetime.now()
+            amount_total = sum(
+                (price * qty for _, qty, price in priced), Decimal("0.00")
+            )
+            self.session.add(
+                IdempotencyKey(
+                    user_id=user_id, idem_key=idem_key, order_no=order_no
+                )
+            )
+            self.session.add(
+                Order(
+                    order_no=order_no,
+                    user_id=user_id,
+                    state=OrderState.REJECTED,
+                    amount_total=amount_total,
+                    expire_at=now,
+                    created_at=now,
+                    updated_at=now,
+                    items=[
+                        OrderItem(
+                            order_no=order_no, sku_id=sku_id, qty=qty, price=price
+                        )
+                        for sku_id, qty, price in priced
+                    ],
+                )
+            )
+            await self.session.flush()
+            await self.session.commit()
+            return order_no
+        except Exception:  # noqa: BLE001 — 留痕失败不能掩盖真正的 InsufficientStock
+            await self.session.rollback()
+            logger.exception("failed to record rejected order")
+            return None
+
+
+async def release_order(
+    session: AsyncSession, order: Order, *, to_state: OrderState
+) -> bool:
+    """取消 / 超时关单：状态迁移 + 归还库存，同一事务（§4.5）。"""
+    service = OrderService(session)
+    if not await service.transition(order.order_no, OrderState.RESERVED, to_state):
+        return False
+    # 与 `reserve()` 相同的加锁顺序：多 SKU 的库存行必须按 `sku_id` 升序
+    # 更新，否则两个订单交叉持有 SKU 时会环等待（A 等 B 的 SKU2、
+    # B 等 A 的 SKU1），表现为偶发死锁——只在多 SKU 订单上出现。
+    for item in sorted(order.items, key=lambda i: str(i.sku_id)):
+        result = await release_stock(session, item.sku_id, item.qty)
+        if result is not StockResult.OK:
+            raise InvalidTransition(
+                f"订单 {order.order_no} 归还库存失败：{result}"
+            )
+    return True

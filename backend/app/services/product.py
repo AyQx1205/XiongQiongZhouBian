@@ -1,0 +1,144 @@
+"""商品域业务逻辑。
+
+三条硬规则：
+
+1. **下架商品不可下单**。`ensure_on_sale()` 是唯一下架判定入口，T07 的
+   `reserve()` 必须调用它——否则「下架」只是个展示属性。
+2. **业务异常用 `AppError` 子类**，不在 service 里抛 HTTPException。
+   service 是领域层，不该知道 HTTP 状态码的语义（虽然映射关系相同）。
+3. **缓存是可选依赖**。`cache=None` 时退化为直查 DB，测试与降级场景都用
+   得上——缓存只是加速，不参与正确性。
+"""
+
+import uuid
+
+from app.core.exceptions import BadRequestError, NotFoundError
+from app.models.product import Product, ProductStatus, Sku
+from app.repositories.product import ProductRepository
+from app.schemas.product import ProductCreate, ProductDetail, ProductUpdate, SkuCreate
+from app.services.cache import CacheState, ProductCache
+
+
+class ProductService:
+    def __init__(
+        self, repo: ProductRepository, cache: ProductCache | None = None
+    ) -> None:
+        self.repo = repo
+        self.cache = cache
+
+    async def create(self, data: ProductCreate) -> Product:
+        product = await self.repo.create(data)
+        await self._reload(product)
+        # 这个 ID 可能刚被「空值缓存」记住过（有人先查了不存在的它），
+        # 不删的话最多 60 秒内查不到新建的商品。
+        if self.cache is not None:
+            await self.cache.invalidate(product.id)
+        return product
+
+    async def get(self, product_id: uuid.UUID) -> Product:
+        product = await self.repo.get_by_id(product_id)
+        if product is None:
+            raise NotFoundError("Product not found")
+        return product
+
+    async def get_detail(self, product_id: uuid.UUID) -> ProductDetail:
+        """带缓存三件套的详情读取（§6.2）。"""
+        if self.cache is None:
+            return await self._load_detail_or_raise(product_id)
+
+        state, value = await self.cache.get(product_id)
+        if state is CacheState.HIT:
+            return value
+        if state is CacheState.NULL:
+            raise NotFoundError("Product not found")
+
+        # 未命中：抢重建权。抢不到就等别人回填，而不是一起砸 DB。
+        if not await self.cache.acquire_lock(product_id):
+            state, value = await self.cache.wait_for_rebuild(product_id)
+            if state is CacheState.HIT:
+                return value
+            if state is CacheState.NULL:
+                raise NotFoundError("Product not found")
+            # 等满 200ms 还没人回填，说明重建方挂了 —— 回源兜底
+            return await self._load_detail_or_raise(product_id)
+
+        try:
+            # 双重检查：抢锁期间可能已经有人写好了
+            state, value = await self.cache.get(product_id)
+            if state is CacheState.HIT:
+                return value
+            if state is CacheState.NULL:
+                raise NotFoundError("Product not found")
+            return await self._load_detail_or_raise(product_id)
+        finally:
+            await self.cache.release_lock(product_id)
+
+    async def _load_detail_or_raise(self, product_id: uuid.UUID) -> ProductDetail:
+        product = await self.repo.get_by_id(product_id)
+        if product is None:
+            # 穿透防护：把「不存在」也缓存住，否则每次查不存在的 ID 都打 DB
+            if self.cache is not None:
+                await self.cache.set_null(product_id)
+            raise NotFoundError("Product not found")
+
+        detail = ProductDetail.model_validate(product)
+        if self.cache is not None:
+            await self.cache.set_detail(product_id, detail)
+        return detail
+
+    async def list(
+        self,
+        *,
+        page: int,
+        size: int,
+        category: str | None = None,
+        status: ProductStatus | None = None,
+    ) -> tuple[list[Product], int]:
+        return await self.repo.list_page(
+            page=page, size=size, category=category, status=status
+        )
+
+    async def update(self, product_id: uuid.UUID, data: ProductUpdate) -> Product:
+        product = await self.get(product_id)
+        product = await self.repo.update(product, data)
+        await self._reload(product)
+        # 先写 DB 再删缓存。顺序反了会出现「删完缓存、DB 还没提交，
+        # 读请求把旧值又写回缓存」的经典脏读。
+        if self.cache is not None:
+            await self.cache.invalidate(product.id)
+        return product
+
+    async def add_sku(self, product_id: uuid.UUID, data: SkuCreate) -> Sku:
+        product = await self.get(product_id)
+        sku = await self.repo.add_sku(product, data)
+        if self.cache is not None:
+            await self.cache.invalidate(product_id)
+        return sku
+
+    async def _reload(self, product: Product) -> None:
+        """把 `INSERT/UPDATE` 后处于过期状态的属性读回来。
+
+        两件事必须分开做：
+
+        1. `refresh(product)` 刷新**列属性**。`created_at` 是 `server_default`，
+           `flush()` 只知道「值由数据库生成」，属性被标记为 expired；不刷新的话，
+           后面在 Pydantic 序列化时访问它会在异步上下文之外触发 SELECT，
+           直接抛 `MissingGreenlet`。
+        2. `refresh(product, ["skus"])` 加载**关系**。`lazy="selectin"` 只在
+           查询时自动生效，`flush()` 出来的实例不会自动带上它。
+        """
+        await self.repo.session.refresh(product)
+        await self.repo.session.refresh(product, attribute_names=["skus"])
+
+    @staticmethod
+    def ensure_on_sale(product: Product) -> None:
+        """下单前的守卫（T07 调用）。
+
+        用 `AppError` 而不是直接 404：区分「商品不存在」和「商品已下架」
+        对排查很重要——前者是脏数据，后者是运营动作。
+        """
+        if product.status is not ProductStatus.ON_SALE:
+            raise BadRequestError(
+                f"Product {product.id} is not on sale",
+                code="PRODUCT_NOT_ON_SALE",
+            )

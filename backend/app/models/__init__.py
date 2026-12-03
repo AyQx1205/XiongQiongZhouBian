@@ -1,0 +1,23 @@
+"""ORM 模型。
+
+所有模型必须在这里 import 一次，Alembic 的 `target_metadata` 才看得见它们
+（`Base.metadata` 只收集「已导入模块」里定义的表）。
+"""
+
+from app.models.infra import IdempotencyKey
+from app.models.inventory import Inventory
+from app.models.order import Order, OrderItem, OrderState
+from app.models.product import Product, ProductStatus, Sku
+from app.models.user import User
+
+__all__ = [
+    "IdempotencyKey",
+    "Inventory",
+    "Order",
+    "OrderItem",
+    "OrderState",
+    "Product",
+    "ProductStatus",
+    "Sku",
+    "User",
+]

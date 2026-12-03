@@ -1,0 +1,217 @@
+"""订单接口。
+
+三件事按顺序发生，顺序不能换：
+
+1. **闸门**（`StockGate`）先看 Redis 投影，明确不足就直接拒，不进事务
+2. **预占事务**：幂等键 → 价格快照 → 逐 SKU 条件扣减 → `CREATED→RESERVED`
+3. **提交后**才写 Redis 投影（由 `register_after_commit` 保证，见 `database.py`）
+
+`GET /orders/{order_no}` 对他人的订单返回 404 而不是 403：403 等于承认
+「这个订单号存在」，可以被用来枚举系统里的订单。
+
+**支付是唯一允许在路由层手动 `commit()` 的接口**。`PAYING` 必须在结算之前
+落库，否则结算失败时没有任何任务能扫到这笔订单（§4.5 / §5.2）。
+"""
+
+import hmac
+import logging
+from typing import Annotated
+
+from fastapi import APIRouter, Header, Path, Query, Response, status
+
+from app.config import settings
+from app.core.exceptions import AppError, ConflictError, UnauthorizedError
+from app.dependencies import (
+    CurrentUser,
+    DBSession,
+    OrderServiceDep,
+    PaymentServiceDep,
+    StockGateDep,
+)
+from app.schemas import (
+    OrderCreate,
+    OrderResponse,
+    OrderSummary,
+    Page,
+    PageMeta,
+)
+from app.services.order import InsufficientStock
+from app.services.payment import SettlementFailed
+from app.services.projection import GateDecision
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/orders", tags=["Orders"])
+
+
+@router.post("", response_model=OrderResponse, status_code=status.HTTP_201_CREATED)
+async def create_order(
+    payload: OrderCreate,
+    current_user: CurrentUser,
+    service: OrderServiceDep,
+    gate: StockGateDep,
+    response: Response,
+    idem_key: Annotated[
+        str, Header(alias="Idempotency-Key", min_length=8, max_length=64)
+    ],
+) -> OrderResponse:
+    """下单。
+
+    `Idempotency-Key` 必填：没有它，网络抖动导致的重发会变成两个真实订单。
+    客户端可以用请求 UUID，重试时原样带上。
+    """
+    # ① 闸门：只读 Redis，明确不足时直接拒，连 DB 连接都不用取
+    for item in payload.items:
+        if await gate.check(item.sku_id, item.qty) is GateDecision.REJECT:
+            raise ConflictError(
+                "库存不足",
+                code="OUT_OF_STOCK",
+                details={"source": "gate", "sku_id": str(item.sku_id)},
+            )
+
+    # ② 预占事务
+    try:
+        outcome = await service.reserve(
+            user_id=current_user.id,
+            items=[(item.sku_id, item.qty) for item in payload.items],
+            idem_key=idem_key,
+        )
+    except InsufficientStock as exc:
+        raise ConflictError(
+            "库存不足",
+            code="OUT_OF_STOCK",
+            details={
+                "source": "mysql",
+                # 留痕成功才有单号；留痕失败（None）时不要伪造一个
+                "order_no": exc.order_no,
+                "state": "REJECTED",
+            },
+        ) from exc
+
+    # 幂等命中：库存没有第二次扣减，语义上是「取回已创建的订单」，
+    # 用 200 而不是 201，客户端不必区分「新建」还是「重放」。
+    if not outcome.created:
+        response.status_code = status.HTTP_200_OK
+
+    return OrderResponse.model_validate(outcome.order)
+
+
+@router.post(
+    "/{order_no}/pay",
+    response_model=OrderResponse,
+    status_code=status.HTTP_200_OK,
+    responses={
+        202: {"description": "支付已受理，结算未完成，等待回调重试"},
+        409: {"description": "订单不存在 / 状态不可支付 / 已过期"},
+    },
+)
+async def pay_order(
+    order_no: Annotated[str, Path(min_length=1, max_length=32)],
+    current_user: CurrentUser,
+    payment: PaymentServiceDep,
+    session: DBSession,
+    response: Response,
+) -> OrderResponse:
+    """发起支付并（桩网关）立即结算。
+
+    两段提交，中间有一个真实的 `PAYING` 窗口：
+
+    ```
+    start()  → RESERVED → PAYING  ← 这里 commit
+    settle() → PAYING → PAID + reserved→sold（同一事务）
+    ```
+
+    `commit()` 必须放在路由层，不能交给 `get_db` 收口：`get_db` 在响应
+    返回之后才提交，而 `settle()` 需要「已提交的 `PAYING`」作为输入——
+    否则结算失败时那笔订单根本不在 `PAYING` 的扫描范围内（§4.5）。
+    """
+    # **先把 id 取出来**：`settle()` 失败时会 rollback，把 `current_user`
+    # 这个 ORM 对象 expire 掉；之后再访问 `current_user.id` 会在同步属性
+    # 访问里触发一次 SELECT，异步上下文直接 `MissingGreenlet`。
+    user_id = current_user.id
+
+    intent = await payment.start(order_no, user_id)
+    await session.commit()
+
+    try:
+        paid = await payment.settle(order_no)
+    except SettlementFailed:
+        # 网关侧很可能已扣款，本地结算失败。返回 202 而不是 5xx/4xx：
+        # 后两者会让客户端认为「支付失败」，引导用户再付一次。
+        # 订单留在 `PAYING`，由回调重投或 `pay_timeout`（T12）收敛。
+        response.status_code = status.HTTP_202_ACCEPTED
+        pending = await payment.get_for_user(order_no, user_id)
+        return OrderResponse.model_validate(pending)
+
+    logger.info(
+        "payment settled order_no=%s payment_id=%s",
+        order_no,
+        intent.payment_id,
+    )
+    return OrderResponse.model_validate(paid)
+
+
+@router.post(
+    "/{order_no}/pay/callback",
+    response_model=OrderResponse,
+    responses={
+        401: {"description": "回调签名不合法"},
+        503: {"description": "结算失败，等待网关重投"},
+    },
+)
+async def payment_callback(
+    order_no: Annotated[str, Path(min_length=1, max_length=32)],
+    payment: PaymentServiceDep,
+    signature: Annotated[str, Header(alias="X-Payment-Signature")],
+) -> OrderResponse:
+    """网关回调：只做结算，可以重复投递。
+
+    **没有用户鉴权**——网关不是用户。安全性靠验签，且这个端点的能力被
+    压到最小：只能把一笔**已经是 `PAYING`** 的订单推成 `PAID`，既不能
+    造单也不能改金额。重复投递由 `settle()` 的条件更新吸收。
+    """
+    if not hmac.compare_digest(
+        signature.encode(), settings.payment_callback_secret.encode()
+    ):
+        raise UnauthorizedError("回调签名不合法", code="INVALID_SIGNATURE")
+
+    try:
+        order = await payment.settle(order_no)
+    except SettlementFailed as exc:
+        # 用 503 而不是 4xx：网关见到 4xx 会判定「永久失败」不再重投，
+        # 那笔已扣款的订单就永远停在 `PAYING` 上，没有任何任务能救它。
+        raise AppError(
+            "结算失败，请稍后重试",
+            code="SETTLEMENT_FAILED",
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            details={"order_no": order_no},
+        ) from exc
+
+    return OrderResponse.model_validate(order)
+
+
+@router.get("", response_model=Page[OrderSummary])
+async def list_orders(
+    current_user: CurrentUser,
+    service: OrderServiceDep,
+    page: Annotated[int, Query(ge=1)] = 1,
+    size: Annotated[int, Query(ge=1, le=100)] = 20,
+) -> Page[OrderSummary]:
+    """我的订单，按创建时间倒序。走 `idx_user_created`。"""
+    orders, total = await service.list_for_user(
+        current_user.id, page=page, size=size
+    )
+    return Page[OrderSummary](
+        items=[OrderSummary.model_validate(order) for order in orders],
+        meta=PageMeta(total=total, page=page, size=size),
+    )
+
+
+@router.get("/{order_no}", response_model=OrderResponse)
+async def get_order(
+    order_no: Annotated[str, Path(min_length=1, max_length=32)],
+    current_user: CurrentUser,
+    service: OrderServiceDep,
+) -> OrderResponse:
+    order = await service.get_for_user(order_no, current_user.id)
+    return OrderResponse.model_validate(order)
