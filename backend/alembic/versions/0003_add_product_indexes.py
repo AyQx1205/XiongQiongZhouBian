@@ -8,10 +8,10 @@ T06：按真实查询模式补索引。
 
 两个索引对应两种真实入口：
 
-| 查询 | 走的索引 |
-|---|---|
-| `WHERE category=? AND status=? ORDER BY created_at DESC` | `idx_products_category_status_created` |
-| `WHERE status=? ORDER BY created_at DESC`（首页「全部在售」） | `idx_products_status_created` |
+- `idx_products_category_status_created`
+  ← `category=? AND status=? ORDER BY created_at DESC`
+- `idx_products_status_created`
+  ← `status=? ORDER BY created_at DESC`（首页「全部在售」）
 
 排序不需要显式的 `DESC` 索引：MySQL 8 的 backward index scan 可以直接
 反向遍历升序索引，`ORDER BY created_at DESC, id DESC` 不会产生 filesort。

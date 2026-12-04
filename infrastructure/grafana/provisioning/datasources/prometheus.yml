@@ -1,0 +1,15 @@
+# Grafana 数据源。uid 固定成 `prometheus`——面板 JSON 里引用的是 uid 而不是
+# 名字，自动生成 uid 的话，删掉数据源重建后面板会全部变成 "datasource not found"。
+apiVersion: 1
+
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://prometheus:9090
+    isDefault: true
+    # 面板时间范围超过 5 天才需要调大，默认 11000 个点足够
+    jsonData:
+      httpMethod: POST
+      timeInterval: 5s

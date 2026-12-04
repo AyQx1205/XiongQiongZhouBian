@@ -17,6 +17,7 @@ T02：把 user-service 的 `6e9314e0b6ec_create_users_table` 迁移重写为 MyS
 from typing import Sequence, Union
 
 import sqlalchemy as sa
+
 from alembic import op
 
 revision: str = "0001"

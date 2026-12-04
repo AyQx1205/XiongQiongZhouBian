@@ -1,0 +1,16 @@
+# 面板自动装载。`path` 指向挂载进容器的 JSON 目录，Grafana 启动时会扫描它，
+# 之后每 10s 再看一次有没有新文件（allowUiUpdates: false 表示 UI 上的改动
+# 不会被写回文件，重启即还原——面板必须以仓库里的 JSON 为准）。
+apiVersion: 1
+
+providers:
+  - name: ecommerce
+    orgId: 1
+    folder: Ecommerce
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    updateIntervalSeconds: 10
+    options:
+      path: /var/lib/grafana/dashboards
+      foldersFromFilesStructure: false

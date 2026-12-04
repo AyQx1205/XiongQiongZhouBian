@@ -15,8 +15,9 @@ T07 的验收和 T09 的并发测试**在物理上无法执行**。
 from typing import Sequence, Union
 
 import sqlalchemy as sa
-from alembic import op
 from sqlalchemy.dialects import mysql
+
+from alembic import op
 
 revision: str = "0004"
 down_revision: Union[str, Sequence[str], None] = "0003"

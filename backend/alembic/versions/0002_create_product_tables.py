@@ -11,6 +11,7 @@ T04：商品域两张表。索引只建「现在就有查询模式」的那几�
 from typing import Sequence, Union
 
 import sqlalchemy as sa
+
 from alembic import op
 
 revision: str = "0002"

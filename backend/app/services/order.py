@@ -22,6 +22,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import BadRequestError, ConflictError, NotFoundError
+from app.core.metrics import observe_stock_op
 from app.database import register_after_commit
 from app.models.infra import IdempotencyKey
 from app.models.inventory import Inventory
@@ -241,32 +242,54 @@ class OrderService:
         在这里回滚并另起事务记录 `REJECTED`。
         """
         if not items:
+            observe_stock_op("reserve", "invalid")
             raise BadRequestError("订单至少需要一个 SKU", code="EMPTY_ORDER")
 
         for attempt in range(2):
             try:
-                return await self._reserve_once(user_id, items, idem_key)
+                outcome = await self._reserve_once(user_id, items, idem_key)
             except IntegrityError as exc:
                 if not _is_duplicate_idempotency_key(exc):
+                    observe_stock_op("reserve", "error")
                     raise
                 await self.session.rollback()
-                return await self._replay(user_id, idem_key)
+                outcome = await self._replay(user_id, idem_key)
+                # `replay` 与 `ok` 分开：「请求量大但库存只动了一点」的常见
+                # 原因就是客户端在重试，混在一起会让容量规划算出偏大的负载。
+                observe_stock_op("reserve", "replay")
+                return outcome
             except InsufficientStock as exc:
+                observe_stock_op("reserve", "insufficient")
                 await self.session.rollback()
                 # 拒绝也要留痕（§4.3）：用户投诉「我明明点到了」时能查到原因。
                 # 但闸门拒绝的请求不落库——那在 HTTP 层就已经被挡掉了。
                 exc.order_no = await self._record_rejected(user_id, items, idem_key)
                 raise
+            except NotFoundError:
+                observe_stock_op("reserve", "missing")
+                raise
+            except BadRequestError:
+                observe_stock_op("reserve", "invalid")
+                raise
             except OperationalError as exc:
                 if not _is_deadlock(exc):
+                    observe_stock_op("reserve", "error")
                     raise
                 await self.session.rollback()
                 if attempt == 1:
                     # 重试一次仍死锁 → 让客户端重试，而不是无限占着连接
+                    observe_stock_op("reserve", "conflict")
                     raise ConflictError(
                         "系统繁忙，请重试", code="RETRY_LATER"
                     ) from exc
                 logger.warning("deadlock on reserve, retrying once")
+            else:
+                # 计数在 `flush` 之后、`commit` 之前。`commit` 由 `get_db`
+                # 收口，那里没有拿到订单号的钩子；而提交失败（连接被掐）
+                # 是进程级故障，会同时打崩所有请求，不会让这个计数失真到
+                # 影响判断。
+                observe_stock_op("reserve", "ok")
+                return outcome
 
         raise AssertionError("unreachable")  # pragma: no cover
 
@@ -479,6 +502,9 @@ async def release_order(
     """
     service = OrderService(session, projection)
     if not await service.transition(order.order_no, OrderState.RESERVED, to_state):
+        # `skip` 是幂等命中，不是失败。单独一个标签，才能把「真取消」和
+        # 「重复取消」分开：两者都返回 200，只看 HTTP 状态码分不出来。
+        observe_stock_op("release", "skip")
         return False
     # 与 `reserve()` 相同的加锁顺序：多 SKU 的库存行必须按 `sku_id` 升序
     # 更新，否则两个订单交叉持有 SKU 时会环等待（A 等 B 的 SKU2、
@@ -487,8 +513,10 @@ async def release_order(
     for item in items:
         result = await release_stock(session, item.sku_id, item.qty)
         if result is not StockResult.OK:
+            observe_stock_op("release", result.value)
             raise InvalidTransition(
                 f"订单 {order.order_no} 归还库存失败：{result}"
             )
     service._schedule_projection([(item.sku_id, item.qty) for item in items])
+    observe_stock_op("release", "ok")
     return True

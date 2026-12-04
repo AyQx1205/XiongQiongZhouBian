@@ -1,6 +1,7 @@
 name: ecommerce-platform
 
-# 6 个容器：mysql / redis / rabbitmq / app / celery-worker / celery-beat
+# 8 个容器：mysql / redis / rabbitmq / prometheus / grafana / app /
+# celery-worker / celery-beat
 # 基础设施一次到位（§10），后续阶段只加应用容器，不再动这里。
 #
 # 所有宿主端口都绑 127.0.0.1：本机可连，公网不可达。
@@ -127,6 +128,70 @@ services:
     restart: unless-stopped
     logging: *logging
 
+  # ─── Prometheus（T14 拉取 /metrics）───────────────────────
+  prometheus:
+    image: ${PROMETHEUS_IMAGE:-prom/prometheus:v3.1.0}
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      # 7 天足够定位「上周的那次抖动」；再长就要算磁盘——抓取点数是
+      # 路由数 × 状态码数 × 分位桶数，压测几天能到几十万序列。
+      - --storage.tsdb.retention.time=7d
+      # 只读模式下的自监控：Prometheus 自己能回答「抓取有没有超时」
+      - --web.enable-lifecycle
+    volumes:
+      - ./infrastructure/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    extra_hosts:
+      # 只在「应用跑在宿主机、监控跑在容器」时才用得上（见 prometheus.yml
+      # 里 targets 的注释）。compose 全量启动时走服务名，不需要它。
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:9090/-/healthy"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+    logging: *logging
+
+  # ─── Grafana（T14 面板）──────────────────────────────────
+  grafana:
+    image: ${GRAFANA_IMAGE:-grafana/grafana:11.4.0}
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      # 本地开发允许匿名只读：省掉每次重启后登录的麻烦，也避免有人把
+      # admin/admin 当成默认值带进更靠后的环境。
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      # 关掉「检查更新」：容器没出网权限时会一直重试并刷日志
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      TZ: Asia/Shanghai
+    volumes:
+      # 数据源与面板都从文件装载，UI 上的改动不会被保留（面板的唯一真相
+      # 是仓库里的 JSON）
+      - ./infrastructure/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infrastructure/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      prometheus:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:3000/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+    logging: *logging
+
   # ─── 应用（模块化单体）─────────────────────────────────
   app:
     build:
@@ -216,3 +281,6 @@ volumes:
   # 不挂这个卷，容器重启后队列、交换机、绑定关系全部重建；未消费的消息
   # 由 durable 属性决定的「消息本体」也会丢
   rabbitmq_data:
+  # TSDB：重启后历史曲线不丢，否则每次 compose up 面板都从零开始
+  prometheus_data:
+  grafana_data:

@@ -28,6 +28,11 @@ from app.config import settings
 from app.core.exceptions import register_exception_handlers
 from app.core.health import router as health_router
 from app.core.logging import RequestContextMiddleware, setup_logging
+from app.core.metrics import (
+    METRICS_PATH,
+    MetricsMiddleware,
+    metrics_endpoint,
+)
 from app.database import SessionLocal, engine
 from app.routers import auth, orders, products, users
 from app.services.projection import StockProjection
@@ -73,10 +78,18 @@ app = FastAPI(
     redoc_url="/redoc",
 )
 
+# 后加的中间件在**外层**：Metrics 必须包住 RequestContext，
+# 否则 RequestContext 内部兜底生成的 500 响应到不了 Metrics，
+# 错误率会永远偏低（而错误率偏低比偏高危险得多）。
 app.add_middleware(RequestContextMiddleware)
+app.add_middleware(MetricsMiddleware)
 register_exception_handlers(app)
 
 app.include_router(health_router)
+
+# 监控端点不挂 `/api/v1`：Prometheus 的抓取路径写死在配置文件里，
+# 不该跟着业务 API 一起升版本。也不进 OpenAPI——它不是给人调的。
+app.add_route(METRICS_PATH, metrics_endpoint, include_in_schema=False)
 
 api_v1 = APIRouter(prefix="/api/v1")
 api_v1.include_router(auth.router)

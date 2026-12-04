@@ -28,6 +28,7 @@ from redis.exceptions import NoScriptError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.core.metrics import observe_gate
 from app.models.inventory import Inventory
 
 logger = logging.getLogger(__name__)
@@ -44,6 +45,15 @@ class GateDecision(enum.IntEnum):
     REJECT = 0  # 终局拒绝，不查 DB
     PASS = 1  # 放行，由 MySQL 裁决
     FAIL_OPEN = -1  # 无投影 / Redis 异常 → 放行
+
+
+# 枚举 → 指标标签。用映射而不是 `decision.name.lower()`：枚举名改了
+# 指标标签就跟着变，Grafana 的查询会静默失效（返回 no data，不报错）。
+_GATE_LABEL = {
+    GateDecision.REJECT: "reject",
+    GateDecision.PASS: "pass",
+    GateDecision.FAIL_OPEN: "fail_open",
+}
 
 
 def stock_key(sku_id: uuid.UUID) -> str:
@@ -73,8 +83,16 @@ class StockGate:
                 raw = await self.redis.evalsha(
                     self._sha, 1, stock_key(sku_id), qty
                 )
-            return GateDecision(int(raw))
+            # 计数放在 `int(raw)` 转换之后：Lua 返回的脏值（比如脚本被替换成
+            # 返回字符串）会走下面的 except 记成 fail_open，不该被记成一次
+            # 成功的放行/拒绝。
+            decision = GateDecision(int(raw))
+            observe_gate(_GATE_LABEL.get(decision, "fail_open"))
+            return decision
         except Exception as exc:  # noqa: BLE001 — 闸门故障绝不能变成下单故障
+            # fail-open 单独计数：它的比例持续上升意味着投影失效（Redis 抖动、
+            # Key 被清），此时「拦截率下降」不是好事，而是削峰能力正在消失。
+            observe_gate("fail_open")
             logger.warning(
                 "gate unavailable, fail-open",
                 extra={"extra_fields": {"sku": str(sku_id), "err": type(exc).__name__}},

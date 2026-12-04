@@ -13,6 +13,7 @@
 import uuid
 
 from app.core.exceptions import BadRequestError, NotFoundError
+from app.core.metrics import observe_cache
 from app.models.product import Product, ProductStatus, Sku
 from app.repositories.product import ProductRepository
 from app.schemas.product import ProductCreate, ProductDetail, ProductUpdate, SkuCreate
@@ -42,33 +43,48 @@ class ProductService:
         return product
 
     async def get_detail(self, product_id: uuid.UUID) -> ProductDetail:
-        """带缓存三件套的详情读取（§6.2）。"""
+        """带缓存三件套的详情读取（§6.2）。
+
+        每个 return 之前都要记一次 `cache_lookups_total`，**一次业务查询
+        记一次**。急着在 `cache.get()` 里记会让这个计数变成「Redis 调用
+        次数」：下面的双重检查和 `wait_for_rebuild` 的轮询都会额外读缓存，
+        命中率会被系统性低估（分母虚大）。
+        """
         if self.cache is None:
             return await self._load_detail_or_raise(product_id)
 
         state, value = await self.cache.get(product_id)
         if state is CacheState.HIT:
+            observe_cache("hit")
             return value
         if state is CacheState.NULL:
+            observe_cache("null")
             raise NotFoundError("Product not found")
 
         # 未命中：抢重建权。抢不到就等别人回填，而不是一起砸 DB。
         if not await self.cache.acquire_lock(product_id):
             state, value = await self.cache.wait_for_rebuild(product_id)
             if state is CacheState.HIT:
+                # 等到了别人回填的值 —— 对这次查询而言就是命中
+                observe_cache("hit")
                 return value
             if state is CacheState.NULL:
+                observe_cache("null")
                 raise NotFoundError("Product not found")
             # 等满 200ms 还没人回填，说明重建方挂了 —— 回源兜底
+            observe_cache("miss")
             return await self._load_detail_or_raise(product_id)
 
         try:
             # 双重检查：抢锁期间可能已经有人写好了
             state, value = await self.cache.get(product_id)
             if state is CacheState.HIT:
+                observe_cache("hit")
                 return value
             if state is CacheState.NULL:
+                observe_cache("null")
                 raise NotFoundError("Product not found")
+            observe_cache("miss")
             return await self._load_detail_or_raise(product_id)
         finally:
             await self.cache.release_lock(product_id)

@@ -39,6 +39,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import ConflictError, NotFoundError
+from app.core.metrics import observe_stock_op
 from app.models.order import Order, OrderState
 from app.services.inventory import StockResult, settle_stock
 from app.services.order import PAY_DEADLINE, OrderService
@@ -224,9 +225,11 @@ class PaymentService:
 
         # 重复投递的常见形态：上一次已经成功，网关没收到响应又投一次。
         if order.state is OrderState.PAID:
+            observe_stock_op("settle", "replay")
             return order
 
         if order.state is not OrderState.PAYING:
+            observe_stock_op("settle", "conflict")
             raise ConflictError(
                 f"订单状态为 {order.state.value}，不可结算",
                 code="ORDER_NOT_PAYABLE",
@@ -242,7 +245,9 @@ class PaymentService:
             await self.session.rollback()
             latest = await self.session.get(Order, order_no)
             if latest is not None and latest.state is OrderState.PAID:
+                observe_stock_op("settle", "replay")
                 return latest
+            observe_stock_op("settle", "conflict")
             raise ConflictError("订单状态已变更", code="ORDER_STATE_CONFLICT")
 
         # **按 `sku_id` 升序**：结算会锁 `inventory` 的多行，两个订单交叉持有
@@ -259,6 +264,7 @@ class PaymentService:
                 failed_sku = item.sku_id
                 # 整体回滚：`sold` 没有加上去，订单也不能停在 PAID（§4.5）。
                 await self.session.rollback()
+                observe_stock_op("settle", result.value)
                 logger.error(
                     "settlement failed order_no=%s sku_id=%s reason=%s",
                     order_no,
@@ -270,5 +276,6 @@ class PaymentService:
         order.state = OrderState.PAID
         # 与刚执行的 UPDATE 对齐，省一次 SELECT（同 `_reserve_once` 的做法）
         order.paid_at = paid_at
+        observe_stock_op("settle", "ok")
         logger.info("order paid order_no=%s", order_no)
         return order

@@ -20,6 +20,7 @@ from typing import Any
 
 import redis.asyncio as aioredis
 
+from app.core.metrics import observe_cache
 from app.schemas.product import ProductDetail
 
 logger = logging.getLogger(__name__)
@@ -84,6 +85,7 @@ class ProductCache:
         try:
             raw = await self.redis.get(self._key(product_id))
         except Exception as exc:  # noqa: BLE001 — 降级优先，不让缓存故障变成 5xx
+            observe_cache("error")
             logger.warning(
                 "cache read failed, falling back to db",
                 extra=_log_extra(product_id, exc),
@@ -96,10 +98,11 @@ class ProductCache:
             return CacheState.NULL, None
 
         try:
-            return CacheState.HIT, ProductDetail.model_validate_json(raw)
+            detail = ProductDetail.model_validate_json(raw)
         except Exception:  # noqa: BLE001 — 缓存里是旧版本结构，当未命中处理
             logger.warning("cache payload invalid, treating as miss")
             return CacheState.MISS, None
+        return CacheState.HIT, detail
 
     # ── 写 ─────────────────────────────────────────────────────────────────
 

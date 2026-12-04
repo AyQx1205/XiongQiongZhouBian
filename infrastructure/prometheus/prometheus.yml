@@ -1,0 +1,32 @@
+# Prometheus 抓取配置（T14）
+#
+# 只抓两个目标：
+#   - app：业务指标（HTTP / 库存 / 闸门 / 缓存 / outbox）
+#   - prometheus：自身健康度，用来区分「应用没数据」和「抓取器自己挂了」
+#
+# 抓取间隔与 `app/core/metrics.py` 的 OUTBOX_REFRESH_INTERVAL 对齐（都是 5s）。
+# 抓得更勤没有意义：outbox 积压 5s 才刷一次 Gauge，抓 1s 只会拿到 5 个相同的点。
+
+global:
+  scrape_interval: 5s
+  # 规则求值（告警/记录规则）可以比抓取慢：它算的是趋势，不需要跟采样同频
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: ecommerce-app
+    metrics_path: /metrics
+    # 抓取超时必须大于应用侧采集耗时：outbox 积压查询限了 1s（超时即放弃并
+    # 记 outbox_collect_errors_total），加上渲染与网络，5s 是安全余量。
+    scrape_timeout: 5s
+    static_configs:
+      # 容器内按服务名解析。**只在宿主机跑 uvicorn、监控容器单独起时**
+      # 把这里改成 `host.docker.internal:8000`（compose 里已加 host-gateway）。
+      - targets: ["app:8000"]
+        labels:
+          service: ecommerce-backend
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+        labels:
+          service: prometheus

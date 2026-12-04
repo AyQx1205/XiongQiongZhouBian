@@ -37,6 +37,7 @@ cd backend
 curl localhost:8000/health          # 200，只探进程
 curl localhost:8000/health/ready    # 200，探 MySQL + 迁移
 curl localhost:8000/health/degraded # 200，探 Redis / RabbitMQ（软依赖）
+curl localhost:8000/metrics         # 200，Prometheus 指标（text/plain）
 ```
 
 接口文档：<http://localhost:8000/docs>
@@ -54,16 +55,55 @@ cd backend
 
 Linux / CI 上装了 `make` 的话，根目录有等价的 `make setup / db-init / migrate / test`。
 
+## 可观测性
+
+应用在 `/metrics` 暴露 Prometheus 文本格式，不挂 `/api/v1`（抓取路径不该跟
+业务 API 一起升版本），也不进 OpenAPI。
+
+| 指标 | 类型 | 标签 | 说明 |
+|---|---|---|---|
+| `http_requests_total` | counter | `method` `path` `status` | 请求量 / 错误率 |
+| `http_request_duration_seconds` | histogram | `method` `path` | 延迟分位，桶边界贴着 200ms 设 |
+| `http_requests_in_progress` | gauge | — | 在途数，比 QPS 更早暴露连接池打满 |
+| `stock_operations_total` | counter | `op` `result` | `reserve`/`release`/`settle` × `ok`/`insufficient`/`missing`/`replay`/`conflict`/`invalid` |
+| `stock_gate_decisions_total` | counter | `decision` | `pass`/`reject`/`fail_open` |
+| `cache_lookups_total` | counter | `state` | `hit`/`miss`/`null`/`error` |
+| `outbox_pending` | gauge | `status` | T13 建表后自动出数，之前恒为 0 且不查库 |
+
+三个容易写错的地方，代码里都有对应注释：
+
+1. **`path` 标签必须是路由模板**（`/api/v1/orders/{order_no}`）。写原始 URL
+   的话，一个订单一条时间序列，压测十分钟能把 TSDB 打爆。
+2. **命中率按「业务查询」计，不按 Redis 调用计**。`get_detail` 有双重检查和
+   抢占等待，按调用次数记会让分母虚大好几倍。
+3. **`fail_open` 与 `pass` 分开**。合并之后闸门失效在面板上看起来像「一切正常」。
+
+起监控栈：
+
+```bash
+docker compose up -d prometheus grafana
+# Prometheus  http://localhost:9090
+# Grafana     http://localhost:3000  （匿名只读，无需登录）
+```
+
+Grafana 的数据源与面板都由 `infrastructure/grafana/provisioning/` 自动装载，
+面板定义在 `infrastructure/grafana/dashboards/ecommerce-overview.json`。
+UI 上的修改不会写回文件（`allowUiUpdates: false`）——面板的唯一真相是仓库。
+
+只用本机进程跑应用、监控起容器时，把 `prometheus.yml` 里的 target 改成
+`host.docker.internal:8000`（compose 里已加 `host-gateway`）。
+
 ## 目录结构
 
 ```
 backend/
 ├── app/
-│   ├── core/              # 异常、结构化日志、健康检查
+│   ├── core/              # 异常、结构化日志、健康检查、Prometheus 指标
 │   ├── models/            # ORM：user / product / inventory / order
 │   ├── schemas/           # Pydantic 请求响应
 │   ├── repositories/      # 数据访问，只拼 SQL 不含业务判断
 │   ├── services/          # 业务逻辑 + 事务边界
+│   ├── tasks/             # Celery：超时关单 / 支付超时
 │   ├── routers/           # HTTP 层
 │   └── main.py
 ├── alembic/versions/      # 0001 users → 0002 products → 0003 索引 → 0004 交易表
@@ -71,7 +111,7 @@ backend/
 └── tests/{unit,integration}
 docs/perf.md               # 十万级数据下的索引与耗时证据
 legacy/user-service/       # 微服务时代的实现，已搬迁
-infrastructure/mysql/      # Docker 初始化 SQL（本机不用）
+infrastructure/            # mysql 初始化 SQL、prometheus 抓取配置、grafana 面板
 ```
 
 ## 分层约定
@@ -98,10 +138,16 @@ service 只 `flush()`，不自己 `commit()`（T07 的预占事务是例外，�
 | P0 基座 | T01 基础设施、T02 用户模块、T03 公共基座 | ✅ |
 | P1 商品与缓存 | T04 商品/SKU、T05 缓存三件套、T06 索引 | ✅ |
 | P2 库存与预占 | T07 交易模型、T08 Redis 闸门、T09 并发验证 | ✅ |
-| P3 订单与异步 | T10 订单接口 ✅、T11 支付、T12 取消与关单、T13 Outbox | 进行中 |
-| P4 监控与压测 | T14–T16 | 未开始 |
+| P3 订单与异步 | T10 订单接口、T11 支付桩、T12 取消与超时关单 | ✅ |
+| P3 订单与异步 | T13 Outbox + MQ 事件 | ⏸ 等 broker |
+| P4 监控与压测 | T14 监控与健康检查 | ✅ |
+| P4 监控与压测 | T15 压测、T16 文档与 CI | 未开始 |
 
-测试：122 passing（28 单元 + 94 集成）。核心验收 **200 并发抢 100 件，成交 100、超卖 0**。
+测试：**173 passing**（28 单元 + 145 集成）。核心验收 **200 并发抢 100 件，成交 100、超卖 0**。
+
+> T13 的实现分两半：outbox 表与「事件同事务写入」不依赖 broker，可以和
+> publisher / consumer 分开做。当前状态是「等 RabbitMQ 就绪」——`/metrics`
+> 里的 `outbox_pending` 会在这张表建好之后自动开始出数。
 
 ## 已实现的机制
 
@@ -117,6 +163,8 @@ service 只 `flush()`，不自己 `commit()`（T07 的预占事务是例外，�
 | 缓存三件套 | `services/cache.py` | 空值缓存 / 互斥锁 / TTL 抖动，Redis 挂了直查 DB |
 | 提交后投影 | `database.register_after_commit` | 投影只在 `COMMIT` 成功后写，回滚不影响 Redis |
 | 越权保护 | `routers/orders.py` | 他人订单返回 404 而不是 403，不泄露存在性 |
+| 指标埋点 | `core/metrics.py` | `path` 用路由模板防时间序列爆炸；`/metrics` 不自统计 |
+| 三级健康检查 | `core/health.py` | `ready` 只看硬依赖；Redis 挂了绝不能让 LB 摘流量 |
 
 ## 设计文档
 
@@ -126,6 +174,7 @@ service 只 `flush()`，不自己 `commit()`（T07 的预占事务是例外，�
 
 ## Docker
 
-`docker-compose.yml` 仍保留（4 个容器：mysql / redis / rabbitmq / app）。
+`docker-compose.yml` 编排 8 个容器：mysql / redis / rabbitmq / prometheus /
+grafana / app / celery-worker / celery-beat。
 当前 Windows 环境下 Docker Desktop 的端口转发依赖 `wsl.exe`，被安全策略拦截，
 宿主机端口建不起来，所以开发走本机进程。容器内通信是正常的。

@@ -17,6 +17,8 @@ dependencies = [
     "python-jose[cryptography]>=3.5.0,<4.0.0",
     "bcrypt>=5.0.0,<6.0.0",
     "python-multipart>=0.0.26,<0.0.27",
+    # T14：/metrics 的指标实现。官方客户端，无传递依赖（纯 stdlib）。
+    "prometheus-client>=0.21.0,<1.0.0",
 ]
 
 [tool.poetry]
