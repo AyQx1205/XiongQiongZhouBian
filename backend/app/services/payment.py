@@ -169,9 +169,7 @@ class PaymentService:
 
         now = await db_now(self.session)
         if order.state is OrderState.PAYING:
-            raise ConflictError(
-                "支付正在进行，请等待结果", code="PAYMENT_IN_PROGRESS"
-            )
+            raise ConflictError("支付正在进行，请等待结果", code="PAYMENT_IN_PROGRESS")
         if order.state is not OrderState.RESERVED:
             raise ConflictError(
                 f"订单状态为 {order.state.value}，不可支付",

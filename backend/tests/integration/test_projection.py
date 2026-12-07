@@ -152,9 +152,7 @@ class TestRebuild:
         await projection.rebuild_all()
         assert int(await redis.get(stock_key(sku_id))) == 100
 
-    async def test_rebuild_survives_concurrent_release(
-        self, env, monkeypatch
-    ):
+    async def test_rebuild_survives_concurrent_release(self, env, monkeypatch):
         """验收⑧：rebuild 的 SET 覆盖了并发的 INCRBY 时，version 校验要能救回来。
 
         完整时序：

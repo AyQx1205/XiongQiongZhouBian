@@ -192,7 +192,5 @@ def register_exception_handlers(app: FastAPI) -> None:
         )
         return JSONResponse(
             status_code=HTTP_500_INTERNAL_SERVER_ERROR,
-            content=_error_body(
-                request, "INTERNAL_ERROR", "Internal server error"
-            ),
+            content=_error_body(request, "INTERNAL_ERROR", "Internal server error"),
         )

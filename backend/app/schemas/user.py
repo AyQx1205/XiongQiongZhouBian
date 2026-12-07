@@ -7,6 +7,7 @@ from app.core.constants import MAX_PASSWORD_BYTES
 
 # ─── Base ────────────────────────────────────────────────────────────────────
 
+
 class UserBase(BaseModel):
     email: EmailStr
     first_name: str = Field(min_length=1, max_length=100)
@@ -14,6 +15,7 @@ class UserBase(BaseModel):
 
 
 # ─── Requests ────────────────────────────────────────────────────────────────
+
 
 class UserRegister(UserBase):
     # `max_length=64` 统计的是字符数，bcrypt 限制的是字节数：30 个汉字
@@ -46,6 +48,7 @@ class LoginRequest(BaseModel):
 
 
 # ─── Responses ───────────────────────────────────────────────────────────────
+
 
 class UserResponse(UserBase):
     id: uuid.UUID

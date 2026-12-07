@@ -24,15 +24,11 @@ class UserRepository:
         return user
 
     async def get_by_id(self, user_id: uuid.UUID) -> User | None:
-        result = await self.session.execute(
-            select(User).where(User.id == user_id)
-        )
+        result = await self.session.execute(select(User).where(User.id == user_id))
         return result.scalar_one_or_none()
 
     async def get_by_email(self, email: str) -> User | None:
-        result = await self.session.execute(
-            select(User).where(User.email == email)
-        )
+        result = await self.session.execute(select(User).where(User.email == email))
         return result.scalar_one_or_none()
 
     async def update(self, user: User, data: UserUpdate) -> User:
@@ -48,7 +44,5 @@ class UserRepository:
         await self.session.flush()
 
     async def exists_by_email(self, email: str) -> bool:
-        result = await self.session.execute(
-            select(User.id).where(User.email == email)
-        )
+        result = await self.session.execute(select(User.id).where(User.email == email))
         return result.scalar_one_or_none() is not None

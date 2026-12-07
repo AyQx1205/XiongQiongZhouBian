@@ -254,9 +254,7 @@ async def list_orders(
     size: Annotated[int, Query(ge=1, le=100)] = 20,
 ) -> Page[OrderSummary]:
     """我的订单，按创建时间倒序。走 `idx_user_created`。"""
-    orders, total = await service.list_for_user(
-        current_user.id, page=page, size=size
-    )
+    orders, total = await service.list_for_user(current_user.id, page=page, size=size)
     return Page[OrderSummary](
         items=[OrderSummary.model_validate(order) for order in orders],
         meta=PageMeta(total=total, page=page, size=size),

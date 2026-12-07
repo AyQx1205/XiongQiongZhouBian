@@ -218,15 +218,11 @@ class TestOutOfStock:
 
         headers = {**auth(token), "Idempotency-Key": uuid.uuid4().hex}
 
-        first = await api.post(
-            "/api/v1/orders", json=body(sku_id, 5), headers=headers
-        )
+        first = await api.post("/api/v1/orders", json=body(sku_id, 5), headers=headers)
         assert first.status_code == 409, first.text
         first_no = first.json()["error"]["details"]["order_no"]
 
-        second = await api.post(
-            "/api/v1/orders", json=body(sku_id, 5), headers=headers
-        )
+        second = await api.post("/api/v1/orders", json=body(sku_id, 5), headers=headers)
         assert second.status_code == 409, second.text
         details = second.json()["error"]["details"]
         assert details["source"] == "replay"

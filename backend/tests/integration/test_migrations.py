@@ -32,8 +32,10 @@ async def _create_database(url: str) -> None:
         async with engine.begin() as conn:
             database = make_url(url).database
             await conn.execute(
-                text(f"CREATE DATABASE IF NOT EXISTS `{database}` "
-                     "CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci")
+                text(
+                    f"CREATE DATABASE IF NOT EXISTS `{database}` "
+                    "CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci"
+                )
             )
     finally:
         await engine.dispose()

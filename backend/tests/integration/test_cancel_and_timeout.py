@@ -387,9 +387,7 @@ class TestPayTimeoutRevertsOrWaits:
         assert (await pay(api, order_no, token)).status_code == 200
         assert (await order_row(factory, order_no))["state"] == "PAID"
 
-    async def test_pending_status_keeps_paying(
-        self, api, paying_order, factory
-    ):
+    async def test_pending_status_keeps_paying(self, api, paying_order, factory):
         """`PENDING` 不是失败：保持 `PAYING`，既不放库存也不关单。
 
         用户可能正在付款，退回 `RESERVED` 会让库存被别人买走，等他扣款

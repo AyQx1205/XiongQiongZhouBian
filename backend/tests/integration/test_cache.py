@@ -104,9 +104,7 @@ class TestBreakdown:
         await require_redis.flushdb()
         db_hits["n"] = 0
 
-        factory = async_sessionmaker(
-            db_engine, expire_on_commit=False, autoflush=False
-        )
+        factory = async_sessionmaker(db_engine, expire_on_commit=False, autoflush=False)
 
         async def one_call():
             async with factory() as session:
@@ -221,9 +219,7 @@ class TestCacheAside:
             await session.commit()
 
             # 回调此刻还没执行：缓存里仍是旧值，证明删除被推迟了
-            assert (
-                await require_redis.get(ProductCache._key(product_id)) is not None
-            )
+            assert await require_redis.get(ProductCache._key(product_id)) is not None
 
             await run_after_commit(session)
             assert await require_redis.get(ProductCache._key(product_id)) is None

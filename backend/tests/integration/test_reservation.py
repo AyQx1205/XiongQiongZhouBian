@@ -130,9 +130,10 @@ class TestReserve:
                 await service.reserve(
                     user_id=uuid.uuid4(), items=[(sku_id, 5)], idem_key="key-low"
                 )
-            assert "不足" in str(exc_info.value) or "Insufficient" in type(
-                exc_info.value
-            ).__name__
+            assert (
+                "不足" in str(exc_info.value)
+                or "Insufficient" in type(exc_info.value).__name__
+            )
 
         async with factory() as session:
             rejected = await session.scalar(

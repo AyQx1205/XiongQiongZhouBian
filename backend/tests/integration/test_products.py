@@ -112,9 +112,7 @@ class TestFilterAndStatus:
         await _create_product(client, name="A", category="figure", skus=[])
         await _create_product(client, name="B", category="badge", skus=[])
 
-        response = await client.get(
-            "/api/v1/products", params={"category": "badge"}
-        )
+        response = await client.get("/api/v1/products", params={"category": "badge"})
         body = response.json()
 
         assert body["meta"]["total"] == 1

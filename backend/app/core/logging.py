@@ -32,8 +32,16 @@ request_id_ctx: contextvars.ContextVar[str] = contextvars.ContextVar(
 
 # 出现在这些键名里的值一律打码
 _SENSITIVE_KEYS = frozenset(
-    {"password", "hashed_password", "token", "access_token", "refresh_token",
-     "authorization", "secret", "secret_key"}
+    {
+        "password",
+        "hashed_password",
+        "token",
+        "access_token",
+        "refresh_token",
+        "authorization",
+        "secret",
+        "secret_key",
+    }
 )
 
 

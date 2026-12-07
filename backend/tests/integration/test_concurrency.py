@@ -52,13 +52,9 @@ async def hot_sku(pool_engine, db_engine):
     session 级 fixture，`create_all` 在那里执行。少了这个依赖，测试会报
     `Table 'products' doesn't exist`。
     """
-    factory = async_sessionmaker(
-        pool_engine, expire_on_commit=False, autoflush=False
-    )
+    factory = async_sessionmaker(pool_engine, expire_on_commit=False, autoflush=False)
     async with factory() as session:
-        product = Product(
-            name="星穹周边 · 限量 100 件", status=ProductStatus.ON_SALE
-        )
+        product = Product(name="星穹周边 · 限量 100 件", status=ProductStatus.ON_SALE)
         session.add(product)
         await session.flush()
         sku = Sku(product_id=product.id, spec="默认", price=Decimal("99.00"))
@@ -192,9 +188,7 @@ class TestMultiSku:
             sku_b_id = sku_b.id
             await session.commit()
 
-        result = await _reserve_one(
-            factory, sku_a, qty=50, idem_key="multi-key-a"
-        )
+        result = await _reserve_one(factory, sku_a, qty=50, idem_key="multi-key-a")
         # 单独构造一个同时要 A 和 B 的请求：A 够、B 不够
         async with factory() as session:
             with pytest.raises(Exception):

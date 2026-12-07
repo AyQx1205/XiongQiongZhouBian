@@ -125,9 +125,7 @@ class ProductCache:
         就能查到。用长 TTL 会让「新建的商品查不到」变成难排查的线上问题。
         """
         try:
-            await self.redis.set(
-                self._key(product_id), NULL_SENTINEL, ex=self.null_ttl
-            )
+            await self.redis.set(self._key(product_id), NULL_SENTINEL, ex=self.null_ttl)
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "cache null-write failed",

@@ -19,8 +19,7 @@ async def invariant_diffs(session: AsyncSession) -> dict[str, int]:
     """返回 {不变式编号: 违反条数}。"""
     conservation = await session.scalar(
         text(
-            "SELECT COUNT(*) FROM inventory "
-            "WHERE available + reserved + sold <> total"
+            "SELECT COUNT(*) FROM inventory WHERE available + reserved + sold <> total"
         )
     )
 

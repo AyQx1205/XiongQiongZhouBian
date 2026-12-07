@@ -3,12 +3,15 @@ from httpx import AsyncClient
 
 class TestRegisterEndpoint:
     async def test_register_success(self, client: AsyncClient):
-        response = await client.post("/api/v1/auth/register", json={
-            "email": "test@example.com",
-            "first_name": "Test",
-            "last_name": "User",
-            "password": "SecurePass1",
-        })
+        response = await client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "test@example.com",
+                "first_name": "Test",
+                "last_name": "User",
+                "password": "SecurePass1",
+            },
+        )
         assert response.status_code == 201
         data = response.json()
         assert data["email"] == "test@example.com"
@@ -31,71 +34,90 @@ class TestRegisterEndpoint:
         assert response.status_code == 409
 
     async def test_register_invalid_email(self, client: AsyncClient):
-        response = await client.post("/api/v1/auth/register", json={
-            "email": "not-an-email",
-            "first_name": "Test",
-            "last_name": "User",
-            "password": "SecurePass1",
-        })
+        response = await client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "not-an-email",
+                "first_name": "Test",
+                "last_name": "User",
+                "password": "SecurePass1",
+            },
+        )
         assert response.status_code == 422
 
     async def test_register_weak_password_no_uppercase(self, client: AsyncClient):
-        response = await client.post("/api/v1/auth/register", json={
-            "email": "test2@example.com",
-            "first_name": "Test",
-            "last_name": "User",
-            "password": "weakpass1",
-        })
+        response = await client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "test2@example.com",
+                "first_name": "Test",
+                "last_name": "User",
+                "password": "weakpass1",
+            },
+        )
         assert response.status_code == 422
 
     async def test_register_weak_password_no_digit(self, client: AsyncClient):
-        response = await client.post("/api/v1/auth/register", json={
-            "email": "test3@example.com",
-            "first_name": "Test",
-            "last_name": "User",
-            "password": "WeakPassNoDigit",
-        })
+        response = await client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "test3@example.com",
+                "first_name": "Test",
+                "last_name": "User",
+                "password": "WeakPassNoDigit",
+            },
+        )
         assert response.status_code == 422
 
     async def test_register_short_password(self, client: AsyncClient):
-        response = await client.post("/api/v1/auth/register", json={
-            "email": "test4@example.com",
-            "first_name": "Test",
-            "last_name": "User",
-            "password": "Sh0rt",
-        })
+        response = await client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "test4@example.com",
+                "first_name": "Test",
+                "last_name": "User",
+                "password": "Sh0rt",
+            },
+        )
         assert response.status_code == 422
 
-    async def test_register_password_over_bcrypt_byte_limit(
-        self, client: AsyncClient
-    ):
+    async def test_register_password_over_bcrypt_byte_limit(self, client: AsyncClient):
         """30 个汉字 = 90 字节，字符数没超但字节数超了 bcrypt 的 72 上限。
 
         以前这里会 500（bcrypt 抛 ValueError），现在必须是 422。
         """
         password = "A1" + "汉" * 30
-        response = await client.post("/api/v1/auth/register", json={
-            "email": "longpass@example.com",
-            "first_name": "Test",
-            "last_name": "User",
-            "password": password,
-        })
+        response = await client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "longpass@example.com",
+                "first_name": "Test",
+                "last_name": "User",
+                "password": password,
+            },
+        )
         assert response.status_code == 422, response.text
         assert response.json()["error"]["code"] == "VALIDATION_ERROR"
 
 
 class TestLoginEndpoint:
     async def test_login_success(self, client: AsyncClient):
-        await client.post("/api/v1/auth/register", json={
-            "email": "login@example.com",
-            "first_name": "Test",
-            "last_name": "User",
-            "password": "SecurePass1",
-        })
-        response = await client.post("/api/v1/auth/login", data={
-            "username": "login@example.com",
-            "password": "SecurePass1",
-        })
+        await client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "login@example.com",
+                "first_name": "Test",
+                "last_name": "User",
+                "password": "SecurePass1",
+            },
+        )
+        response = await client.post(
+            "/api/v1/auth/login",
+            data={
+                "username": "login@example.com",
+                "password": "SecurePass1",
+            },
+        )
         assert response.status_code == 200
         data = response.json()
         assert "access_token" in data
@@ -103,54 +125,75 @@ class TestLoginEndpoint:
         assert data["token_type"] == "bearer"
 
     async def test_login_wrong_password(self, client: AsyncClient):
-        await client.post("/api/v1/auth/register", json={
-            "email": "login2@example.com",
-            "first_name": "Test",
-            "last_name": "User",
-            "password": "SecurePass1",
-        })
-        response = await client.post("/api/v1/auth/login", data={
-            "username": "login2@example.com",
-            "password": "WrongPass1",
-        })
+        await client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "login2@example.com",
+                "first_name": "Test",
+                "last_name": "User",
+                "password": "SecurePass1",
+            },
+        )
+        response = await client.post(
+            "/api/v1/auth/login",
+            data={
+                "username": "login2@example.com",
+                "password": "WrongPass1",
+            },
+        )
         assert response.status_code == 401
 
     async def test_login_nonexistent_user(self, client: AsyncClient):
-        response = await client.post("/api/v1/auth/login", data={
-            "username": "nobody@example.com",
-            "password": "SecurePass1",
-        })
+        response = await client.post(
+            "/api/v1/auth/login",
+            data={
+                "username": "nobody@example.com",
+                "password": "SecurePass1",
+            },
+        )
         assert response.status_code == 401
 
     async def test_login_with_overlong_password_is_401_not_500(
         self, client: AsyncClient
     ):
         """超长密码必须走「凭证无效」，不能因为 bcrypt 抛错变成 500。"""
-        await client.post("/api/v1/auth/register", json={
-            "email": "login3@example.com",
-            "first_name": "Test",
-            "last_name": "User",
-            "password": "SecurePass1",
-        })
-        response = await client.post("/api/v1/auth/login", data={
-            "username": "login3@example.com",
-            "password": "A" * 100,
-        })
+        await client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "login3@example.com",
+                "first_name": "Test",
+                "last_name": "User",
+                "password": "SecurePass1",
+            },
+        )
+        response = await client.post(
+            "/api/v1/auth/login",
+            data={
+                "username": "login3@example.com",
+                "password": "A" * 100,
+            },
+        )
         assert response.status_code == 401, response.text
 
 
 class TestGetMeEndpoint:
     async def test_get_me_success(self, client: AsyncClient):
-        await client.post("/api/v1/auth/register", json={
-            "email": "me@example.com",
-            "first_name": "Test",
-            "last_name": "User",
-            "password": "SecurePass1",
-        })
-        login = await client.post("/api/v1/auth/login", data={
-            "username": "me@example.com",
-            "password": "SecurePass1",
-        })
+        await client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "me@example.com",
+                "first_name": "Test",
+                "last_name": "User",
+                "password": "SecurePass1",
+            },
+        )
+        login = await client.post(
+            "/api/v1/auth/login",
+            data={
+                "username": "me@example.com",
+                "password": "SecurePass1",
+            },
+        )
         token = login.json()["access_token"]
         response = await client.get(
             "/api/v1/users/me",
@@ -171,18 +214,25 @@ class TestGetMeEndpoint:
         )
         assert response.status_code == 401
 
+
 class TestUpdateMeEndpoint:
     async def test_update_me_success(self, client: AsyncClient):
-        await client.post("/api/v1/auth/register", json={
-            "email": "update@example.com",
-            "first_name": "Old",
-            "last_name": "Name",
-            "password": "SecurePass1",
-        })
-        login = await client.post("/api/v1/auth/login", data={
-            "username": "update@example.com",
-            "password": "SecurePass1",
-        })
+        await client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "update@example.com",
+                "first_name": "Old",
+                "last_name": "Name",
+                "password": "SecurePass1",
+            },
+        )
+        login = await client.post(
+            "/api/v1/auth/login",
+            data={
+                "username": "update@example.com",
+                "password": "SecurePass1",
+            },
+        )
         token = login.json()["access_token"]
         response = await client.patch(
             "/api/v1/users/me",
@@ -200,16 +250,22 @@ class TestUpdateMeEndpoint:
 
 class TestDeleteMeEndpoint:
     async def test_delete_me_success(self, client: AsyncClient):
-        await client.post("/api/v1/auth/register", json={
-            "email": "delete@example.com",
-            "first_name": "Test",
-            "last_name": "User",
-            "password": "SecurePass1",
-        })
-        login = await client.post("/api/v1/auth/login", data={
-            "username": "delete@example.com",
-            "password": "SecurePass1",
-        })
+        await client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "delete@example.com",
+                "first_name": "Test",
+                "last_name": "User",
+                "password": "SecurePass1",
+            },
+        )
+        login = await client.post(
+            "/api/v1/auth/login",
+            data={
+                "username": "delete@example.com",
+                "password": "SecurePass1",
+            },
+        )
         token = login.json()["access_token"]
         response = await client.delete(
             "/api/v1/users/me",
@@ -225,17 +281,23 @@ class TestDeleteMeEndpoint:
 
 class TestGetUserEndpoint:
     async def test_get_user_by_id_success(self, client: AsyncClient):
-        register = await client.post("/api/v1/auth/register", json={
-            "email": "getuser@example.com",
-            "first_name": "Test",
-            "last_name": "User",
-            "password": "SecurePass1",
-        })
+        register = await client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "getuser@example.com",
+                "first_name": "Test",
+                "last_name": "User",
+                "password": "SecurePass1",
+            },
+        )
         user_id = register.json()["id"]
-        login = await client.post("/api/v1/auth/login", data={
-            "username": "getuser@example.com",
-            "password": "SecurePass1",
-        })
+        login = await client.post(
+            "/api/v1/auth/login",
+            data={
+                "username": "getuser@example.com",
+                "password": "SecurePass1",
+            },
+        )
         token = login.json()["access_token"]
         response = await client.get(
             f"/api/v1/users/{user_id}",
@@ -245,16 +307,22 @@ class TestGetUserEndpoint:
         assert response.json()["id"] == user_id
 
     async def test_get_user_not_found(self, client: AsyncClient):
-        await client.post("/api/v1/auth/register", json={
-            "email": "getuser2@example.com",
-            "first_name": "Test",
-            "last_name": "User",
-            "password": "SecurePass1",
-        })
-        login = await client.post("/api/v1/auth/login", data={
-            "username": "getuser2@example.com",
-            "password": "SecurePass1",
-        })
+        await client.post(
+            "/api/v1/auth/register",
+            json={
+                "email": "getuser2@example.com",
+                "first_name": "Test",
+                "last_name": "User",
+                "password": "SecurePass1",
+            },
+        )
+        login = await client.post(
+            "/api/v1/auth/login",
+            data={
+                "username": "getuser2@example.com",
+                "password": "SecurePass1",
+            },
+        )
         token = login.json()["access_token"]
         response = await client.get(
             "/api/v1/users/00000000-0000-0000-0000-000000000000",

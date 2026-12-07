@@ -25,9 +25,7 @@ class ProductRepository:
             category=data.category,
             status=data.status,
         )
-        product.skus = [
-            Sku(spec=sku.spec, price=sku.price) for sku in data.skus
-        ]
+        product.skus = [Sku(spec=sku.spec, price=sku.price) for sku in data.skus]
         self.session.add(product)
         await self.session.flush()
         return product
@@ -68,9 +66,7 @@ class ProductRepository:
         base = self._filtered(select(Product), category, status)
 
         total = await self.session.scalar(
-            self._filtered(
-                select(func.count()).select_from(Product), category, status
-            )
+            self._filtered(select(func.count()).select_from(Product), category, status)
         )
 
         rows = await self.session.scalars(

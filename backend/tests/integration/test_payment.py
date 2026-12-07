@@ -37,6 +37,7 @@ from tests.invariants import assert_invariants
 
 # ── 夹具 ───────────────────────────────────────────────────────────────────
 
+
 @pytest_asyncio.fixture
 async def two_sku_order(api, catalog, buyers, factory):
     """含两个 SKU 的订单：`(order_no, first_sku, second_sku, token, snapshot)`。
@@ -148,9 +149,7 @@ class TestPaySuccess:
         assert await stock(factory, sku_id) == (97, 0, 3)
         assert (await order_row(factory, order_no))["state"] == "PAID"
 
-    async def test_pay_deadline_is_ninety_seconds_ahead(
-        self, api, catalog, buyers
-    ):
+    async def test_pay_deadline_is_ninety_seconds_ahead(self, api, catalog, buyers):
         """§5.2 的硬约束：`pay_deadline` 必须显著小于 `expire_at`(15 分钟)。"""
         sku_id, _ = catalog
         _, token = buyers[0]

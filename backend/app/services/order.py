@@ -124,9 +124,7 @@ class OrderService:
         系统里有哪些订单。404 把「不存在」和「不是你的」压成同一个结果。
         """
         order = await self.session.scalar(
-            select(Order).where(
-                Order.order_no == order_no, Order.user_id == user_id
-            )
+            select(Order).where(Order.order_no == order_no, Order.user_id == user_id)
         )
         if order is None:
             raise NotFoundError("Order not found")
@@ -207,9 +205,7 @@ class OrderService:
         if order.state is OrderState.PAYING:
             # §5.1：`PAYING` 没有到 `CANCELLED` 的边。允许它就是
             # 「钱已扣、单已关」——这个项目里最不能出现的一种终态。
-            raise ConflictError(
-                "支付正在进行，无法取消", code="PAYMENT_IN_PROGRESS"
-            )
+            raise ConflictError("支付正在进行，无法取消", code="PAYMENT_IN_PROGRESS")
 
         if order.state is not OrderState.RESERVED:
             raise ConflictError(
@@ -284,9 +280,7 @@ class OrderService:
                 if attempt == 1:
                     # 重试一次仍死锁 → 让客户端重试，而不是无限占着连接
                     observe_stock_op("reserve", "conflict")
-                    raise ConflictError(
-                        "系统繁忙，请重试", code="RETRY_LATER"
-                    ) from exc
+                    raise ConflictError("系统繁忙，请重试", code="RETRY_LATER") from exc
                 logger.warning("deadlock on reserve, retrying once")
             else:
                 # 计数在 `flush` 之后、`commit` 之前。`commit` 由 `get_db`
@@ -317,9 +311,7 @@ class OrderService:
 
         # 2. 价格快照 + 在售校验
         priced = await self._price_items(items)
-        amount_total = sum(
-            (price * qty for _, qty, price in priced), Decimal("0.00")
-        )
+        amount_total = sum((price * qty for _, qty, price in priced), Decimal("0.00"))
 
         now = await db_now(self.session)
         order = Order(
@@ -344,9 +336,7 @@ class OrderService:
             result = await reserve_stock(self.session, sku_id, qty)
             if result is StockResult.MISSING:
                 # 没开售不是「抢不到」，是配置错误 —— 不落 REJECTED（§3.4）
-                raise NotFoundError(
-                    f"SKU {sku_id} 未开售", code="SKU_NOT_ON_SALE"
-                )
+                raise NotFoundError(f"SKU {sku_id} 未开售", code="SKU_NOT_ON_SALE")
             if result is not StockResult.OK:
                 available = await self.session.scalar(
                     select(Inventory.available).where(Inventory.sku_id == sku_id)
@@ -489,9 +479,7 @@ class OrderService:
                 (price * qty for _, qty, price in priced), Decimal("0.00")
             )
             self.session.add(
-                IdempotencyKey(
-                    user_id=user_id, idem_key=idem_key, order_no=order_no
-                )
+                IdempotencyKey(user_id=user_id, idem_key=idem_key, order_no=order_no)
             )
             self.session.add(
                 Order(
@@ -549,9 +537,7 @@ async def release_order(
         result = await release_stock(session, item.sku_id, item.qty)
         if result is not StockResult.OK:
             observe_stock_op("release", result.value)
-            raise InvalidTransition(
-                f"订单 {order.order_no} 归还库存失败：{result}"
-            )
+            raise InvalidTransition(f"订单 {order.order_no} 归还库存失败：{result}")
     service._schedule_projection([(item.sku_id, item.qty) for item in items])
     observe_stock_op("release", "ok")
     return True

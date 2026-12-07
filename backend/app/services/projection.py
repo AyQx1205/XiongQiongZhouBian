@@ -80,9 +80,7 @@ class StockGate:
             except NoScriptError:
                 # Redis 重启 / SCRIPT FLUSH 后需要重新加载
                 self._sha = await self.redis.script_load(GATE_LUA)
-                raw = await self.redis.evalsha(
-                    self._sha, 1, stock_key(sku_id), qty
-                )
+                raw = await self.redis.evalsha(self._sha, 1, stock_key(sku_id), qty)
             # 计数放在 `int(raw)` 转换之后：Lua 返回的脏值（比如脚本被替换成
             # 返回字符串）会走下面的 except 记成 fail_open，不该被记成一次
             # 成功的放行/拒绝。
@@ -244,9 +242,7 @@ class StockProjection:
         async with self.session_factory() as session:
             rows = list(
                 (
-                    await session.execute(
-                        select(Inventory.sku_id, Inventory.available)
-                    )
+                    await session.execute(select(Inventory.sku_id, Inventory.available))
                 ).all()
             )
 
@@ -298,9 +294,7 @@ class StockProjection:
             )
         return rebuilt
 
-    async def run_missing_detector(
-        self, *, interval: float = 60.0
-    ) -> None:
+    async def run_missing_detector(self, *, interval: float = 60.0) -> None:
         """后台协程：每 `interval` 秒补一次缺失的投影。
 
         放在 lifespan 里而不是 Celery：P2 阶段还没有 MQ 容器，而这个循环
