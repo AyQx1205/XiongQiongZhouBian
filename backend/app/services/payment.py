@@ -22,16 +22,15 @@
 
 **时间源**
 
-`start` 用 Python 的 `datetime.now()` 判断过期，和 `reserve()` 写
-`expire_at` 用的是同一个时钟。**不要混用** `NOW(3)`：同机部署下两者等价，
-跨机部署时两边必须统一到 DB 时钟，混着写会得到「写入用 A 时钟、判断用
-B 时钟」的隐性偏差。
+`start` 的过期判断、`settle` 的 `paid_at`、`reserve` 的 `expire_at` 全部取自
+**DB 时钟**（`services/clock.db_now`），和 `close_expired` / `pay_timeout`
+的 `NOW(3)` 同源。混用进程时钟与数据库时钟会得到「写入用 A 时钟、判断用
+B 时钟」的隐性偏差——跨时区部署时表现为整批订单提前/延后一个时区关闭。
 """
 
 import logging
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
 from decimal import Decimal
 from enum import Enum
 
@@ -41,6 +40,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.exceptions import ConflictError, NotFoundError
 from app.core.metrics import observe_stock_op
 from app.models.order import Order, OrderState
+from app.services.clock import db_now
 from app.services.inventory import StockResult, settle_stock
 from app.services.order import PAY_DEADLINE, OrderService
 
@@ -167,7 +167,7 @@ class PaymentService:
         if order is None:
             raise NotFoundError("Order not found")
 
-        now = datetime.now()
+        now = await db_now(self.session)
         if order.state is OrderState.PAYING:
             raise ConflictError(
                 "支付正在进行，请等待结果", code="PAYMENT_IN_PROGRESS"
@@ -236,7 +236,7 @@ class PaymentService:
                 details={"state": order.state.value},
             )
 
-        paid_at = datetime.now()
+        paid_at = await db_now(self.session)
         if not await self.orders.transition(
             order_no, OrderState.PAYING, OrderState.PAID, paid_at=paid_at
         ):

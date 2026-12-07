@@ -28,6 +28,7 @@ from app.models.infra import IdempotencyKey
 from app.models.inventory import Inventory
 from app.models.order import Order, OrderItem, OrderState
 from app.models.product import Product, ProductStatus, Sku
+from app.services.clock import db_now
 from app.services.inventory import StockResult, release_stock, reserve_stock
 from app.services.projection import StockProjection
 
@@ -73,9 +74,13 @@ class ReserveOutcome:
     created: bool  # False 表示命中幂等键，返回的是原订单
 
 
-def generate_order_no() -> str:
-    """`yyyyMMddHHmmss` + 10 位随机 hex：时间有序便于排查，随机位防碰撞。"""
-    return f"{datetime.now():%Y%m%d%H%M%S}{secrets.token_hex(5)}"
+def generate_order_no(now: datetime | None = None) -> str:
+    """`yyyyMMddHHmmss` + 10 位随机 hex：时间有序便于排查，随机位防碰撞。
+
+    时间前缀应传 **DB 时钟**（`services/clock.db_now`），否则运维按订单号
+    推断时间时，看到的可能是另一个时区的时间。
+    """
+    return f"{(now or datetime.now()):%Y%m%d%H%M%S}{secrets.token_hex(5)}"
 
 
 def _mysql_error_code(exc: Exception) -> int | None:
@@ -299,7 +304,10 @@ class OrderService:
         items: list[tuple[uuid.UUID, int]],
         idem_key: str,
     ) -> ReserveOutcome:
-        order_no = generate_order_no()
+        # 时间戳统一取 DB 时钟：写 `expire_at` 的时钟必须和
+        # `close_expired` 判过期的时钟（SQL `NOW(3)`）是同一个。
+        now = await db_now(self.session)
+        order_no = generate_order_no(now)
 
         # 1. 幂等兜底：唯一键冲突会在 flush 时抛 IntegrityError
         self.session.add(
@@ -313,7 +321,7 @@ class OrderService:
             (price * qty for _, qty, price in priced), Decimal("0.00")
         )
 
-        now = datetime.now()
+        now = await db_now(self.session)
         order = Order(
             order_no=order_no,
             user_id=user_id,
@@ -461,8 +469,8 @@ class OrderService:
                 return existing.order_no
 
             priced = await self._price_items(items)
-            order_no = generate_order_no()
-            now = datetime.now()
+            now = await db_now(self.session)
+            order_no = generate_order_no(now)
             amount_total = sum(
                 (price * qty for _, qty, price in priced), Decimal("0.00")
             )
