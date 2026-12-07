@@ -28,6 +28,7 @@ from app.dependencies import (
     PaymentServiceDep,
     StockGateDep,
 )
+from app.models.order import OrderState
 from app.schemas import (
     OrderCreate,
     OrderResponse,
@@ -35,13 +36,34 @@ from app.schemas import (
     Page,
     PageMeta,
 )
-from app.services.order import InsufficientStock
+from app.services.order import InsufficientStock, ReserveOutcome
 from app.services.payment import SettlementFailed
 from app.services.projection import GateDecision
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/orders", tags=["Orders"])
+
+
+def _replay(outcome: ReserveOutcome, response: Response) -> OrderResponse:
+    """重放已有订单：成功单返回 200，被拒单仍然是 409。
+
+    **被拒单不能伪装成 200**：客户端按状态码分支，看到 2xx 就会认为下单
+    成功，而订单实际上是 `REJECTED`。重试携带同一个 `Idempotency-Key`
+    的场景（超时重发、用户连点）里，这种误判会直接变成客诉。
+    """
+    if outcome.order.state is OrderState.REJECTED:
+        raise ConflictError(
+            "库存不足",
+            code="OUT_OF_STOCK",
+            details={
+                "source": "replay",
+                "order_no": outcome.order.order_no,
+                "state": OrderState.REJECTED.value,
+            },
+        )
+    response.status_code = status.HTTP_200_OK
+    return OrderResponse.model_validate(outcome.order)
 
 
 @router.post("", response_model=OrderResponse, status_code=status.HTTP_201_CREATED)
@@ -59,8 +81,16 @@ async def create_order(
 
     `Idempotency-Key` 必填：没有它，网络抖动导致的重发会变成两个真实订单。
     客户端可以用请求 UUID，重试时原样带上。
+
+    **顺序：幂等重放 → 闸门 → 预占。** 重放放在最前面不是优化，是正确性：
+    售罄后重试时投影已经是 0，先过闸门会把一笔已经成功的订单判成 409。
     """
-    # ① 闸门：只读 Redis，明确不足时直接拒，连 DB 连接都不用取
+    # ① 幂等重放：命中就返回原订单，不再过闸门、不再扣库存
+    existing = await service.find_existing(current_user.id, idem_key)
+    if existing is not None:
+        return _replay(existing, response)
+
+    # ② 闸门：只读 Redis，明确不足时直接拒，连 DB 连接都不用取
     for item in payload.items:
         if await gate.check(item.sku_id, item.qty) is GateDecision.REJECT:
             raise ConflictError(
@@ -69,7 +99,7 @@ async def create_order(
                 details={"source": "gate", "sku_id": str(item.sku_id)},
             )
 
-    # ② 预占事务
+    # ③ 预占事务
     try:
         outcome = await service.reserve(
             user_id=current_user.id,
@@ -91,7 +121,7 @@ async def create_order(
     # 幂等命中：库存没有第二次扣减，语义上是「取回已创建的订单」，
     # 用 200 而不是 201，客户端不必区分「新建」还是「重放」。
     if not outcome.created:
-        response.status_code = status.HTTP_200_OK
+        return _replay(outcome, response)
 
     return OrderResponse.model_validate(outcome.order)
 

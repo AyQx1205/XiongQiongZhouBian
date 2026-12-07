@@ -112,6 +112,34 @@ class TestIdempotency:
         assert len(await order_states(factory, user_id)) == 1
         assert await redis_client.get(stock_key(sku_id)) == "95"
 
+    async def test_retry_after_sellout_returns_original_order(
+        self, api, catalog, buyers, factory, projection, redis_client
+    ):
+        """售罄后重试：闸门不能把一笔已经成交的订单改成 409。
+
+        构造方式：先把投影归零（真实场景里就是 100 件卖完之后的状态），
+        再用同一个 `Idempotency-Key` 重发。重放必须先于闸门，否则这个请求
+        会被 `source=gate` 拒掉，而它对应的订单其实已经创建成功。
+        """
+        sku_id, _ = catalog
+        _, token = buyers[0]
+        key = uuid.uuid4().hex
+        headers = {**auth(token), "Idempotency-Key": key}
+        await projection.rebuild(sku_id)
+
+        first = await api.post("/api/v1/orders", json=body(sku_id, 5), headers=headers)
+        assert first.status_code == 201, first.text
+
+        # 卖光：投影归零，闸门必然判 REJECT
+        await redis_client.set(stock_key(sku_id), 0)
+
+        second = await api.post("/api/v1/orders", json=body(sku_id, 5), headers=headers)
+
+        assert second.status_code == 200, second.text
+        assert second.json()["order_no"] == first.json()["order_no"]
+        # 没有第二次扣减：仍是 95 / 5 / 0
+        assert await stock(factory, sku_id) == (95, 5, 0)
+
     async def test_missing_idempotency_key_is_rejected(self, api, catalog, buyers):
         """没有幂等键就无法安全重试，直接 422 比「悄悄下单两次」好。"""
         sku_id, _ = catalog
@@ -173,6 +201,40 @@ class TestOutOfStock:
         assert response.json()["error"]["details"]["source"] == "gate"
         assert await order_states(factory, user_id) == []
         assert await stock(factory, sku_id) == (100, 0, 0)
+
+    async def test_retry_rejected_order_stays_409_and_keeps_one_row(
+        self, api, catalog, buyers, factory
+    ):
+        """被拒订单的重放仍是 409，且只留一条 REJECTED。
+
+        200 会让客户端认为“下单成功”，但订单状态是 REJECTED——重试场景里
+        这种误判会直接变成客诉，所以 `source=replay` 必须继续走 409。
+        """
+        sku_id, _ = catalog
+        user_id, token = buyers[0]
+        async with factory() as session:
+            await init_stock(session, sku_id, 1, allow_existing=True)
+            await session.commit()
+
+        headers = {**auth(token), "Idempotency-Key": uuid.uuid4().hex}
+
+        first = await api.post(
+            "/api/v1/orders", json=body(sku_id, 5), headers=headers
+        )
+        assert first.status_code == 409, first.text
+        first_no = first.json()["error"]["details"]["order_no"]
+
+        second = await api.post(
+            "/api/v1/orders", json=body(sku_id, 5), headers=headers
+        )
+        assert second.status_code == 409, second.text
+        details = second.json()["error"]["details"]
+        assert details["source"] == "replay"
+        assert details["order_no"] == first_no
+
+        # 幂等：没有多出一条 REJECTED，库存也没有被碰
+        assert await order_states(factory, user_id) == ["REJECTED"]
+        assert await stock(factory, sku_id) == (1, 0, 0)
 
 
 # ── 验收④ 越权 ─────────────────────────────────────────────────────────────

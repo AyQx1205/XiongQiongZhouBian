@@ -416,17 +416,30 @@ class OrderService:
             priced.append((sku_id, qty, price))
         return priced
 
-    async def _replay(self, user_id: uuid.UUID, idem_key: str) -> ReserveOutcome:
-        """幂等键命中：返回原订单，不重复扣库存。"""
+    async def find_existing(
+        self, user_id: uuid.UUID, idem_key: str
+    ) -> ReserveOutcome | None:
+        """按幂等键取已存在订单；未命中返回 `None`。
+
+        这个方法必须在**闸门之前**调用：重放请求不应该再过一次 Redis 预检。
+        售罄后再重试（网络超时、用户连点）时，投影早已是 0，闸门会把一个
+        已经成功的订单改成 409——幂等契约恰恰在最需要它的场景里失效。
+        """
         row = await self.session.get(IdempotencyKey, (user_id, idem_key))
         if row is None:
-            # 极罕见：冲突来自并发事务未提交，回滚后查不到。让调用方重试
-            raise ConflictError("幂等键冲突但记录不可见，请重试", code="RETRY_LATER")
-
+            return None
         order = await self.session.get(Order, row.order_no)
         if order is None:  # pragma: no cover — 外键缺失意味着数据被手工删过
             raise ConflictError("原订单不存在", code="ORDER_MISSING")
         return ReserveOutcome(order=order, created=False)
+
+    async def _replay(self, user_id: uuid.UUID, idem_key: str) -> ReserveOutcome:
+        """幂等键命中：返回原订单，不重复扣库存。"""
+        outcome = await self.find_existing(user_id, idem_key)
+        if outcome is None:
+            # 极罕见：冲突来自并发事务未提交，回滚后查不到。让调用方重试
+            raise ConflictError("幂等键冲突但记录不可见，请重试", code="RETRY_LATER")
+        return outcome
 
     async def _record_rejected(
         self,
