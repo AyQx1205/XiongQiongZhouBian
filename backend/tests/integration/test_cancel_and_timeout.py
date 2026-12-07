@@ -6,7 +6,7 @@
 |---|---|---|
 | `POST /orders/{no}/cancel` | 用户 | `RESERVED → CANCELLED` + 归还 |
 | `close_expired` | beat，10s | `RESERVED → CANCELLED` + 归还 |
-| `pay_timeout` | beat，10s | 查网关：成功 → 重试结算；失败/无终态 → 退回 `RESERVED` |
+| `pay_timeout` | beat，10s | 成功→重试结算；失败→`RESERVED`；无终态→`PAYING` |
 
 **重复归还不会触发守恒 CHECK**：`available + reserved + sold = total` 仍然
 成立，只是 `total` 被悄悄吹大、`sold` 与已支付订单对不上。所以「重复取消」
@@ -387,16 +387,25 @@ class TestPayTimeoutRevertsOrWaits:
         assert (await pay(api, order_no, token)).status_code == 200
         assert (await order_row(factory, order_no))["state"] == "PAID"
 
-    async def test_pending_status_is_treated_as_no_terminal_state(
+    async def test_pending_status_keeps_paying(
         self, api, paying_order, factory
     ):
+        """`PENDING` 不是失败：保持 `PAYING`，既不放库存也不关单。
+
+        用户可能正在付款，退回 `RESERVED` 会让库存被别人买走，等他扣款
+        成功时订单已经不可结算——「钱已扣、单已关」。宁可多等一轮。
+        """
         order_no, sku_id, _ = paying_order
         await backdate_pay_deadline(factory, order_no)
 
         result = await pay_timeout(factory=factory, gateway=_PendingGateway())
 
-        assert result["reverted"] == 1
-        assert (await order_row(factory, order_no))["state"] == "RESERVED"
+        assert result["pending"] == 1
+        assert result["reverted"] == 0
+        row = await order_row(factory, order_no)
+        assert row["state"] == "PAYING"
+        # 死线保留：它是排查「卡了多久」的线索
+        assert row["pay_deadline"] is not None
         assert await stock(factory, sku_id) == (98, 2, 0)
 
     async def test_gateway_unreachable_keeps_paying(self, api, paying_order, factory):

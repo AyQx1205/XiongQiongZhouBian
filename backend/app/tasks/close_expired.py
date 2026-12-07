@@ -168,10 +168,11 @@ async def pay_timeout(
     - 网关成功 → **重试结算事务**。走到这一步说明上一次结算失败了，订单
       停在 `PAYING`；不推它过去就永远卡住（`close_expired` 只看
       `RESERVED`，两边都扫不到）。
-    - 网关失败 / 无终态 → `PAYING → RESERVED`，用户可以取消或重新支付。
+    - 网关**明确失败** → `PAYING → RESERVED`，用户可以取消或重新支付。
 
-    网关**查不通**时保持 `PAYING` 不动：这时候既不知道钱扣没扣，退回
-    `RESERVED` 会让一笔已扣款的订单放出库存。宁可多等一轮。
+    网关**无终态（`PENDING`）或连不上**时保持 `PAYING` 不动：这时既不知道
+    钱扣没扣，退回 `RESERVED` 会让一笔已扣款的订单放出库存，之后扣款成功
+    时订单已不可结算——正是「钱已扣、单已关」。宁可多等一轮。
     """
     if factory is None:
         async with task_scope() as ctx:
@@ -191,7 +192,13 @@ async def _pay_timeout(
         limit=limit,
     )
 
-    result = {"claimed": len(claimed), "settled": 0, "reverted": 0, "failed": 0}
+    result = {
+        "claimed": len(claimed),
+        "settled": 0,
+        "reverted": 0,
+        "failed": 0,
+        "pending": 0,
+    }
     for order_no in claimed:
         async with factory() as session:
             order = await session.get(Order, order_no)
@@ -218,18 +225,27 @@ async def _pay_timeout(
                     await session.rollback()
                     logger.exception("pay_timeout: settle failed order_no=%s", order_no)
                     result["failed"] += 1
-            elif await OrderService(session).transition(
-                order_no,
-                OrderState.PAYING,
-                OrderState.RESERVED,
-                # 清掉死线：留着旧值会让下一轮 `_claim` 立刻又扫到它，
-                # 排查时也会误以为「这笔还在支付中」。
-                pay_deadline=None,
-            ):
-                await session.commit()
-                result["reverted"] += 1
+            elif status is PaymentStatus.FAILED:
+                # 只有网关**明确说没付成**才退回。`PENDING` 走下面的分支：
+                # 用户可能正在付款，退回 RESERVED 会释放库存，等他扣款成功
+                # 时订单已经不可结算——这是本项目明令禁止的终态。
+                if await OrderService(session).transition(
+                    order_no,
+                    OrderState.PAYING,
+                    OrderState.RESERVED,
+                    # 清掉死线：留着旧值会让下一轮 `_claim` 立刻又扫到它，
+                    # 排查时也会误以为「这笔还在支付中」。
+                    pay_deadline=None,
+                ):
+                    await session.commit()
+                    result["reverted"] += 1
+                else:
+                    await session.rollback()
             else:
+                # PENDING / 未知状态：保持 PAYING，下一轮继续查网关。
+                # 死线保留：它是排查「卡了多久」的唯一线索。
                 await session.rollback()
+                result["pending"] += 1
 
     return result
 
