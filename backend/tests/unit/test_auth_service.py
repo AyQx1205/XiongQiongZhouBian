@@ -5,6 +5,7 @@ from app.services.auth import (
     create_access_token,
     create_refresh_token,
     hash_password,
+    password_too_long,
     verify_password,
 )
 
@@ -40,6 +41,26 @@ class TestPasswordHashing:
     def test_verify_empty_password_returns_false(self):
         hashed = hash_password("SecurePass1")
         assert verify_password("", hashed) is False
+
+
+class TestBcryptByteLimit:
+    """bcrypt 5.x 对 >72 字节的输入抛 ValueError，不能让它变成 500。"""
+
+    def test_multibyte_password_is_rejected_by_length_check(self):
+        # 30 个汉字只有 30 字符（能过 max_length=64），但 90 字节
+        password = "A1" + "汉" * 30
+        assert len(password) < 64
+        assert password_too_long(password) is True
+
+    def test_ascii_password_under_limit_is_accepted(self):
+        assert password_too_long("SecurePass1") is False
+
+    def test_verify_treats_overlong_password_as_wrong(self):
+        hashed = hash_password("SecurePass1")
+        assert verify_password("A" * 100, hashed) is False
+
+    def test_verify_treats_malformed_hash_as_wrong(self):
+        assert verify_password("SecurePass1", "not-a-bcrypt-hash") is False
 
 
 class TestAccessToken:

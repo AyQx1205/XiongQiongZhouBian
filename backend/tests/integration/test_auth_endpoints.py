@@ -66,6 +66,23 @@ class TestRegisterEndpoint:
         })
         assert response.status_code == 422
 
+    async def test_register_password_over_bcrypt_byte_limit(
+        self, client: AsyncClient
+    ):
+        """30 个汉字 = 90 字节，字符数没超但字节数超了 bcrypt 的 72 上限。
+
+        以前这里会 500（bcrypt 抛 ValueError），现在必须是 422。
+        """
+        password = "A1" + "汉" * 30
+        response = await client.post("/api/v1/auth/register", json={
+            "email": "longpass@example.com",
+            "first_name": "Test",
+            "last_name": "User",
+            "password": password,
+        })
+        assert response.status_code == 422, response.text
+        assert response.json()["error"]["code"] == "VALIDATION_ERROR"
+
 
 class TestLoginEndpoint:
     async def test_login_success(self, client: AsyncClient):
@@ -104,6 +121,22 @@ class TestLoginEndpoint:
             "password": "SecurePass1",
         })
         assert response.status_code == 401
+
+    async def test_login_with_overlong_password_is_401_not_500(
+        self, client: AsyncClient
+    ):
+        """超长密码必须走「凭证无效」，不能因为 bcrypt 抛错变成 500。"""
+        await client.post("/api/v1/auth/register", json={
+            "email": "login3@example.com",
+            "first_name": "Test",
+            "last_name": "User",
+            "password": "SecurePass1",
+        })
+        response = await client.post("/api/v1/auth/login", data={
+            "username": "login3@example.com",
+            "password": "A" * 100,
+        })
+        assert response.status_code == 401, response.text
 
 
 class TestGetMeEndpoint:

@@ -5,7 +5,7 @@ from fastapi import HTTPException, status
 from app.models import User
 from app.repositories.user import UserRepository
 from app.schemas import UserRegister, UserUpdate
-from app.services.auth import hash_password, verify_password
+from app.services.auth import hash_password, password_too_long, verify_password
 
 
 class UserService:
@@ -22,6 +22,15 @@ class UserService:
         return await self.repo.create(data, hashed)
 
     async def authenticate(self, email: str, password: str) -> User:
+        # 超长密码在 bcrypt 那里会抛 ValueError（5.x 不再静默截断）。
+        # 先按字节挡掉，避免把一个「密码错误」变成 500；提示语与「邮箱
+        # 不存在」完全一致，不给攻击者任何区分信号。
+        if password_too_long(password):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid email or password",
+            )
+
         user = await self.repo.get_by_email(email)
         if not user:
             raise HTTPException(
