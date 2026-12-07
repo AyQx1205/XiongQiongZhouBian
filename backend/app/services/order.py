@@ -441,6 +441,20 @@ class OrderService:
             raise ConflictError("原订单不存在", code="ORDER_MISSING")
         return ReserveOutcome(order=order, created=False)
 
+    async def replay_if_exists(
+        self, user_id: uuid.UUID, idem_key: str
+    ) -> ReserveOutcome | None:
+        """路由层用的幂等重放：命中时记一次 `replay` 指标。
+
+        指标口径必须跟着代码路径走：重放现在发生在路由层（闸门之前），
+        如果只在 `reserve()` 内部埋点，这条路径会从面板上消失，而
+        「请求量 vs 实际扣减量」的比值恰好靠它才有意义。
+        """
+        outcome = await self.find_existing(user_id, idem_key)
+        if outcome is not None:
+            observe_stock_op("reserve", "replay")
+        return outcome
+
     async def _replay(self, user_id: uuid.UUID, idem_key: str) -> ReserveOutcome:
         """幂等键命中：返回原订单，不重复扣库存。"""
         outcome = await self.find_existing(user_id, idem_key)

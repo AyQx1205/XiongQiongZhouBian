@@ -86,7 +86,7 @@ async def create_order(
     售罄后重试时投影已经是 0，先过闸门会把一笔已经成功的订单判成 409。
     """
     # ① 幂等重放：命中就返回原订单，不再过闸门、不再扣库存
-    existing = await service.find_existing(current_user.id, idem_key)
+    existing = await service.replay_if_exists(current_user.id, idem_key)
     if existing is not None:
         return _replay(existing, response)
 
