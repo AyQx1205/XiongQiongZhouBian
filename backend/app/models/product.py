@@ -13,7 +13,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import Enum as SAEnum
-from sqlalchemy import ForeignKey, Numeric, String, Text, Uuid, func
+from sqlalchemy import ForeignKey, Index, Numeric, String, Text, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -51,6 +51,26 @@ class Product(Base):
         back_populates="product",
         cascade="all, delete-orphan",
         lazy="selectin",
+    )
+
+    __table_args__ = (
+        # 与迁移 0003 保持一致。**索引必须声明在模型里**：
+        # 1. `alembic revision --autogenerate` 以 metadata 为准，模型里没有
+        #    就会生成 `op.drop_index`，一次例行迁移就把线上索引删掉；
+        # 2. 集成测试用 `create_all` 建表，模型里没有就测不到索引。
+        Index(
+            "idx_products_category_status_created",
+            "category",
+            "status",
+            "created_at",
+            "id",
+        ),
+        Index(
+            "idx_products_status_created",
+            "status",
+            "created_at",
+            "id",
+        ),
     )
 
     def __repr__(self) -> str:
