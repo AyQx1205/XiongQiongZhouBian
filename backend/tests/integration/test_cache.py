@@ -16,6 +16,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.exceptions import NotFoundError
+from app.database import run_after_commit
 from app.models.product import ProductStatus
 from app.repositories.product import ProductRepository
 from app.schemas.product import ProductCreate, ProductDetail
@@ -189,9 +190,43 @@ class TestCacheAside:
 
             await service.update(product_id, ProductUpdate(name="新名字"))
             await session.commit()
+            # 生产链路由 get_db 在提交后统一执行回调；这里手动跑一遍，
+            # 验证的正是「缓存失效发生在 COMMIT 之后」这条语义。
+            await run_after_commit(session)
 
             after = await service.get_detail(product_id)
             assert after.name == "新名字", "更新后仍读到旧缓存"
+
+    async def test_invalidation_is_deferred_until_after_commit(
+        self, db_engine, require_redis
+    ):
+        """删除动作必须发生在 COMMIT 之后，而不是 flush 之后。
+
+        否则并发读会在「flush 已执行、commit 未完成」的窗口里读到旧值并
+        把它写回缓存；等 commit 完成，旧值会一直活到 TTL 到期。
+        """
+        product_id = await _make_product(db_engine, name="旧名字")
+        await require_redis.flushdb()
+
+        factory = async_sessionmaker(db_engine, expire_on_commit=False, autoflush=False)
+        async with factory() as session:
+            service = ProductService(
+                ProductRepository(session), ProductCache(require_redis)
+            )
+            await service.get_detail(product_id)  # 回填缓存
+
+            from app.schemas.product import ProductUpdate
+
+            await service.update(product_id, ProductUpdate(name="新名字"))
+            await session.commit()
+
+            # 回调此刻还没执行：缓存里仍是旧值，证明删除被推迟了
+            assert (
+                await require_redis.get(ProductCache._key(product_id)) is not None
+            )
+
+            await run_after_commit(session)
+            assert await require_redis.get(ProductCache._key(product_id)) is None
 
 
 class TestDegradation:

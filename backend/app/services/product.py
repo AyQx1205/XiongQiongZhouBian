@@ -11,9 +11,11 @@
 """
 
 import uuid
+from functools import partial
 
 from app.core.exceptions import BadRequestError, NotFoundError
 from app.core.metrics import observe_cache
+from app.database import register_after_commit
 from app.models.product import Product, ProductStatus, Sku
 from app.repositories.product import ProductRepository
 from app.schemas.product import ProductCreate, ProductDetail, ProductUpdate, SkuCreate
@@ -32,8 +34,7 @@ class ProductService:
         await self._reload(product)
         # 这个 ID 可能刚被「空值缓存」记住过（有人先查了不存在的它），
         # 不删的话最多 60 秒内查不到新建的商品。
-        if self.cache is not None:
-            await self.cache.invalidate(product.id)
+        self._invalidate_after_commit(product.id)
         return product
 
     async def get(self, product_id: uuid.UUID) -> Product:
@@ -118,18 +119,29 @@ class ProductService:
         product = await self.get(product_id)
         product = await self.repo.update(product, data)
         await self._reload(product)
-        # 先写 DB 再删缓存。顺序反了会出现「删完缓存、DB 还没提交，
-        # 读请求把旧值又写回缓存」的经典脏读。
-        if self.cache is not None:
-            await self.cache.invalidate(product.id)
+        # 删缓存必须在 COMMIT 之后：flush 到 commit 之间，并发读看不到新值，
+        # 会把旧值重新写回缓存，之后 commit 完成，脏值一直活到 TTL 到期。
+        self._invalidate_after_commit(product.id)
         return product
 
     async def add_sku(self, product_id: uuid.UUID, data: SkuCreate) -> Sku:
         product = await self.get(product_id)
         sku = await self.repo.add_sku(product, data)
-        if self.cache is not None:
-            await self.cache.invalidate(product_id)
+        self._invalidate_after_commit(product_id)
         return sku
+
+    def _invalidate_after_commit(self, product_id: uuid.UUID) -> None:
+        """登记「提交后删缓存」，与库存投影共用同一套机制（`database.py`）。
+
+        读多写少的商品详情不值得为了一致性上分布式锁：把删除动作挪到
+        commit 之后，窗口就只剩「commit 成功 → 回调执行」的几毫秒，期间
+        读到旧值的请求最多让缓存再活一个 TTL，而不是必然脏一个 TTL。
+        """
+        if self.cache is None:
+            return
+        register_after_commit(
+            self.repo.session, partial(self.cache.invalidate, product_id)
+        )
 
     async def _reload(self, product: Product) -> None:
         """把 `INSERT/UPDATE` 后处于过期状态的属性读回来。
