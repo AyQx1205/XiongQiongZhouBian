@@ -1,5 +1,5 @@
 .PHONY: setup env db-init dev migrate migrate-down revision \
-        test test-unit test-integration lint fmt \
+        test test-unit test-integration lint fmt check \
         worker beat task-close-expired mq \
         up down logs ps clean
 
@@ -54,6 +54,13 @@ lint:
 
 fmt:
 	cd backend && $(PY) -m ruff format .
+
+# 与 CI 完全一致的本地门禁：格式、静态检查、迁移漂移、全部测试
+check:
+	cd backend && $(PY) -m ruff check .
+	cd backend && $(PY) -m ruff format --check .
+	cd backend && $(PY) -m alembic check
+	cd backend && $(PY) -m pytest -q
 
 # ─── Celery（T12 定时任务：超时关单 / 支付超时）──────────────
 # 本机要开两个终端：一个 worker（干活）、一个 beat（每 10s 派活）。

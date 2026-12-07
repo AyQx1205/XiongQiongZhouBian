@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# 同一分支的旧提交跑完就取消：排队等 CI 比取消更浪费时间
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: lint + migrations + tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: ecommerce
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -proot --silent"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+
+      rabbitmq:
+        image: rabbitmq:4.1-management
+        env:
+          RABBITMQ_DEFAULT_USER: ecommerce
+          RABBITMQ_DEFAULT_PASS: ecommerce
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd="rabbitmq-diagnostics -q ping"
+          --health-interval=10s
+          --health-timeout=10s
+          --health-retries=12
+
+    env:
+      # 与 compose 的分工保持一致：业务缓存 1 号库、Celery broker 0 号库
+      DATABASE_URL: mysql+asyncmy://root:root@127.0.0.1:3306/ecommerce?charset=utf8mb4
+      TEST_DATABASE_URL: mysql+asyncmy://root:root@127.0.0.1:3306/ecommerce_test?charset=utf8mb4
+      REDIS_URL: redis://127.0.0.1:6379/1
+      CELERY_BROKER_URL: redis://127.0.0.1:6379/0
+      RABBITMQ_URL: amqp://ecommerce:ecommerce@127.0.0.1:5672/
+      SECRET_KEY: ci-only-not-a-real-secret
+      DEBUG: "false"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-dev.txt
+
+      - name: Install dependencies
+        working-directory: backend
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt -r requirements-dev.txt
+          # 依赖冲突（比如某次升级把 asyncmy 钉死）在这里就暴露，而不是等运行时
+          python -m pip check
+
+      - name: Lint
+        working-directory: backend
+        run: |
+          ruff check .
+          ruff format --check .
+
+      - name: Migrations and drift check
+        working-directory: backend
+        run: |
+          python -m scripts.init_db
+          alembic upgrade head
+          # 模型与迁移一旦漂移，这里非零退出（历史上丢掉过两个列表索引）
+          alembic check
+
+      - name: Tests
+        working-directory: backend
+        run: pytest -q
