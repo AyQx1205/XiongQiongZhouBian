@@ -11,7 +11,7 @@
 
 ## 快速开始（本机）
 
-前置：MySQL 8（3306）、Redis（6379）。RabbitMQ 只在 T13 之后需要。
+前置：MySQL 8（3306）、Redis（6379）。RabbitMQ 从 v5 M1（outbox）起需要。
 
 ```bash
 # 1. 建虚拟环境并装依赖
@@ -53,7 +53,8 @@ cd backend
 ../.venv/Scripts/python.exe -m alembic revision --autogenerate -m "描述"
 ```
 
-Linux / CI 上装了 `make` 的话，根目录有等价的 `make setup / db-init / migrate / test`。
+Linux / CI 上装了 `make` 的话，根目录有等价的 `make db-init / migrate / test`；
+`make check` 与 CI 门禁完全一致（`make setup` 里的解释器路径是 Windows 的）。
 
 ## 可观测性
 
@@ -139,11 +140,15 @@ service 只 `flush()`，不自己 `commit()`（T07 的预占事务是例外，�
 | P1 商品与缓存 | T04 商品/SKU、T05 缓存三件套、T06 索引 | ✅ |
 | P2 库存与预占 | T07 交易模型、T08 Redis 闸门、T09 并发验证 | ✅ |
 | P3 订单与异步 | T10 订单接口、T11 支付桩、T12 取消与超时关单 | ✅ |
-| P3 订单与异步 | T13 Outbox + MQ 事件 | ⏸ 等 broker |
+| P3 订单与异步 | T13 Outbox + MQ 事件（v5 M1） | 🔄 进行中 |
 | P4 监控与压测 | T14 监控与健康检查 | ✅ |
-| P4 监控与压测 | T15 压测、T16 文档与 CI | 未开始 |
+| P4 监控与压测 | T15 压测、T16 文档与 CI | 🟡 CI 已完成（v5 M0） |
 
-测试：**173 passing**（28 单元 + 145 集成）。核心验收 **200 并发抢 100 件，成交 100、超卖 0**。
+测试：**187 passing**（36 单元 + 151 集成）。核心验收 **200 并发抢 100 件，成交 100、超卖 0**。
+
+质量门禁（`.github/workflows/ci.yml`，本地等价命令 `make check`）：
+`ruff check` → `ruff format --check` → `alembic upgrade head && alembic check`
+→ `pytest -q`。迁移与模型的漂移、格式、静态检查、全部测试都在 CI 里强制。
 
 > T13 的实现分两半：outbox 表与「事件同事务写入」不依赖 broker，可以和
 > publisher / consumer 分开做。当前状态是「等 RabbitMQ 就绪」——`/metrics`
@@ -169,6 +174,7 @@ service 只 `flush()`，不自己 `commit()`（T07 的预占事务是例外，�
 ## 设计文档
 
 - `PLAN.md` —— 架构决策、数据模型、状态机、任务拆解
+- `PLAN_V5.md` —— v5 增量计划：outbox / 虚拟道具 / 限购 / 盲盒
 - `docs/perf.md` —— 索引与查询性能的实测数据
 - `PROJECT_AUDIT.md` —— 对原始仓库的源码审计
 
