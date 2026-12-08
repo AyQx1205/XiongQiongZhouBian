@@ -1,369 +1,563 @@
-# 高并发交易系统（模块化单体）
+# 游戏周边限量发售平台
 
 [![CI](https://github.com/AyQx1205/XiongQiongZhouBian/actions/workflows/ci.yml/badge.svg)](https://github.com/AyQx1205/XiongQiongZhouBian/actions/workflows/ci.yml)
 
-一个**限量发售**场景的电商后端：100 件库存、上千人同时抢，保证不超卖、
-不少卖，并且能说清楚每一步为什么这么写。
+一个面向**游戏周边限量发售**场景的后端：手办、盲盒、虚拟道具在同一套交易内核上
+完成「限量、防超卖、防黄牛、支付后发码/开盒」的完整闭环。
 
-技术栈：Python 3.12 / FastAPI / MySQL 8 / Redis / SQLAlchemy 2.0 / Alembic。
+项目是**模块化单体**（Python / FastAPI），按用户、商品、库存、订单划分领域模块；
+在此之上提供事务性 Outbox、虚拟道具序列号池、商品维度限购与盲盒抽盒能力。
 
-> 项目最初是 6 个微服务的骨架，后因跨服务一致性成本远高于收益，改为**单体**。
-> 所有服务边界收敛到 `backend/app` 内的模块边界，用代码约定而非网络调用隔离。
-> 微服务的旧实现已从工作区移除，需要时可以从 git 历史（`fef6ebb` 之前）找回。
+> 项目最初是 6 个微服务的骨架，后因跨服务一致性成本远高于收益，收敛为单体。
+> 微服务的旧实现已从工作区移除，需要时可从 git 历史（`fef6ebb` 之前）找回。
+> 设计与决策记录见 [PLAN.md](PLAN.md) 与 [PLAN_V5.md](PLAN_V5.md)。
 
-## 快速开始（本机）
+## 目录
 
-前置：MySQL 8（3306）、Redis（6379）。RabbitMQ 从 v5 M1（outbox）起需要。
+- [项目简介](#项目简介)
+- [功能特性](#功能特性)
+- [技术栈](#技术栈)
+- [系统架构](#系统架构)
+- [核心流程](#核心流程)
+- [关键设计](#关键设计)
+- [项目结构](#项目结构)
+- [环境要求](#环境要求)
+- [快速开始](#快速开始)
+- [环境变量](#环境变量)
+- [API 一览](#api-一览)
+- [后台任务与消息](#后台任务与消息)
+- [测试](#测试)
+- [压测与故障演练](#压测与故障演练)
+- [Docker 部署](#docker-部署)
+- [可观测性](#可观测性)
+- [已知限制与后续规划](#已知限制与后续规划)
+- [文档索引](#文档索引)
+- [License](#license)
+
+## 项目简介
+
+限量发售的难点不在于「把商品放进购物车」，而在于**并发下的库存与状态一致性**：
+
+- 100 件库存、上千人同时下单，如何保证不超卖、不少卖；
+- 客户端超时重试时，如何保证同一请求只产生一个订单；
+- 支付成功之后，如何保证虚拟道具/兑换码一定发出去、且只发一次；
+- 盲盒的「抽到了什么」如何做到服务端可复算、用户可信；
+- 依赖（Redis / RabbitMQ）故障时，哪些能力可以降级、哪些必须拒绝。
+
+项目围绕这些问题实现了一套可验证的交易内核，并用 262 个自动化用例、Prometheus
+指标与告警、压测脚本、故障演练脚本把「为什么这么设计」落到了可执行的证据上。
+
+**当前状态**：v5 计划的功能已全部落地，CI 通过；生产化还差的项见
+[已知限制与后续规划](#已知限制与后续规划)。
+
+## 功能特性
+
+| 领域 | 能力 |
+|---|---|
+| 用户与权限 | 注册、登录（JWT）、`USER`/`ADMIN` 两档角色；商品写接口仅管理员，用户详情仅本人或管理员 |
+| 商品 | SPU/SKU 建模、分页列表、详情缓存（空值/互斥锁/TTL 抖动）、上下架 |
+| 库存 | 单条条件 `UPDATE` 原子扣减、数据库守恒 `CHECK`、Redis 只读闸门、提交后投影与重建 |
+| 订单 | 幂等下单、8 态状态机、两段式支付、取消/超时关单、订单查询与分页 |
+| 限购与风控 | 商品维度每人限购（先占用再回读）、取消归还额度、Redis 前置预检、同地址多账号拦截 |
+| 虚拟道具 | 兑换码池导入、支付事件异步发码、一次性核销、核销限流 |
+| 盲盒 | 款式/稀有度/权重、概率公示、确定性抽盒、支付后揭示、抽盒记录可复盘 |
+| 消息可靠性 | 事务性 Outbox、relay 租约认领、publisher confirms、指数退避、幂等消费、DLQ |
+| 可观测性 | 三级健康检查、Prometheus 指标、11 条告警规则、Grafana 面板、结构化 JSON 日志 |
+| 工程化 | Alembic 迁移 + 漂移检查、262 个用例、Ruff、GitHub Actions、压测与故障演练脚本 |
+
+## 技术栈
+
+| 类别 | 技术 | 用途 |
+|---|---|---|
+| 语言 | Python 3.12+（支持 3.12–3.13） | 运行环境 |
+| Web 框架 | FastAPI + Uvicorn | HTTP 接口、OpenAPI 文档 |
+| ORM / 驱动 | SQLAlchemy 2.0（async）+ asyncmy | 异步数据访问 |
+| 数据库 | MySQL 8 | 交易数据的唯一权威来源 |
+| 缓存 | Redis 7（redis-py asyncio） | 库存闸门、投影、商品缓存、限流 |
+| 消息队列 | RabbitMQ + aio-pika | `order.paid` 业务事件 |
+| 异步任务 | Celery（Redis broker） | 超时关单、支付超时、Outbox relay |
+| 迁移 | Alembic | 版本化建表与漂移检查 |
+| 配置 | pydantic-settings | `.env` 与环境变量 |
+| 认证 | python-jose（JWT）+ bcrypt | 登录与令牌 |
+| 监控 | prometheus-client | `/metrics` 指标 |
+| 测试 | pytest + pytest-asyncio + httpx | 单元与集成测试 |
+| 质量 | Ruff | lint 与格式化 |
+| 部署 | Docker / Docker Compose | 9 个容器编排 |
+
+## 系统架构
+
+```mermaid
+flowchart LR
+    Client["客户端 / Swagger UI"] -->|HTTP| API["FastAPI 应用"]
+
+    subgraph App["应用进程（模块化单体）"]
+        API --> Services["service 层"]
+        Services --> Repos["repository 层"]
+    end
+
+    Repos --> MySQL[("MySQL 8")]
+    Services --> Redis[("Redis")]
+    Services -->|事务内写 outbox| MySQL
+
+    Relay["Celery relay"] -->|SKIP LOCKED 认领| MySQL
+    Relay -->|publish + confirm| MQ[("RabbitMQ")]
+    MQ --> Consumer["消费者 order.paid"]
+    Consumer --> MySQL
+
+    Worker["Celery worker / beat"] --> MySQL
+    Prometheus["Prometheus"] -->|抓取 /metrics| API
+    Grafana["Grafana"] --> Prometheus
+```
+
+### 模块职责
+
+| 模块 | 职责 |
+|---|---|
+| `app/routers` | HTTP 参数解析、依赖注入、响应模型 |
+| `app/services` | 业务规则、状态机、事务边界 |
+| `app/repositories` | 查询拼装与 `flush()`，不含业务判断 |
+| `app/models` | ORM 表结构、关系与约束 |
+| `app/tasks` | Celery 定时任务与 Outbox relay |
+| `app/consumers` | RabbitMQ 消费者与幂等去重 |
+| `app/core` | 异常、日志、健康检查、指标、限流、事件信封 |
+
+调用方向是单向的：`routers → services → repositories/models`，service 不碰 HTTP
+状态码，repository 不写业务规则。
+
+## 核心流程
+
+### 下单预占
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as 客户端
+    participant A as FastAPI
+    participant R as Redis
+    participant D as MySQL
+
+    C->>A: POST /api/v1/orders（Idempotency-Key）
+    A->>D: 按幂等键查已存在订单
+    Note over A,D: 命中则直接返回原单（重放不再过闸门）
+    A->>R: 限购预检（只读）
+    A->>R: 库存闸门 EVALSHA
+    A->>D: 开启事务
+    Note over A,D: 价格快照 / 地址风控 / 限购占用 / 订单与明细 / 条件扣库存 / 盲盒抽款 / 状态机
+    D-->>A: COMMIT
+    A->>R: after-commit 写库存投影与限购计数
+    A-->>C: 201 RESERVED
+```
+
+### 支付与事件投递
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as 客户端
+    participant A as FastAPI
+    participant D as MySQL
+    participant R as Celery relay
+    participant Q as RabbitMQ
+    participant S as 消费者
+
+    C->>A: POST /orders/{no}/pay
+    A->>D: RESERVED → PAYING（提交，形成可扫描的中间态）
+    A->>D: PAYING → PAID + reserved → sold + 写 outbox
+    D-->>A: COMMIT
+    R->>D: 认领 PENDING（SKIP LOCKED + 60s 租约）
+    R->>Q: publish（publisher confirm）
+    R->>D: 标记 SENT
+    Q->>S: order.paid
+    S->>D: 发放虚拟道具（发放记录幂等）
+```
+
+盲盒在下单事务内完成抽款并落库，支付后通过
+`GET /orders/{no}/box` 揭示；取消/超时会同时归还 SKU 与款式两层库存。
+
+## 关键设计
+
+- **事务边界 = 请求边界**：`get_db` 统一 `commit/rollback`；Redis 投影与限购计数
+  通过 `register_after_commit` 在提交后执行，回滚不会污染缓存。
+- **不超卖靠一条 SQL**：`UPDATE inventory SET available = available - N
+  WHERE sku_id = ? AND available >= N`，判断与扣减同一条语句完成；数据库再用
+  `CHECK (available + reserved + sold = total)` 兜底。
+- **闸门只读、投影只在提交后写**：Redis 只用于削峰，否决即终局；投影保证
+  `Redis >= MySQL.available`，重建时用 `version` 写后校验防止覆盖并发归还。
+- **幂等重放先于闸门**：售罄后客户端重试仍能拿回原订单；被拒订单重放返回 409
+  而不是伪装成 200。
+- **事务性 Outbox**：事件与业务写在同一事务；relay 用租约认领 + publisher
+  confirms，失败指数退避，超过上限置 `FAILED`；消费端按 `(consumer, event_id)`
+  去重，失败进 `<queue>.dlq`。
+- **限购按商品聚合**：先累加再回读校验，超限整单回滚；取消/超时归还额度，
+  避免「点错一次永久少买一件」。
+- **虚拟道具用序列号池**：`code_hash` 唯一约束保证不超发，`virtual_deliveries`
+  主键保证不重发，核销用锁定读保证不双花；兑换码只存哈希。
+- **盲盒确定性随机**：`seed = HMAC(secret, order_no:sku:seq)`，同一订单任何时刻
+  复算一致；抽盒记录保存 seed、权重快照与概率版本，`scripts/replay_draws.py`
+  可复盘。
+- **软依赖 fail-open、硬依赖 fail-closed**：Redis/ RabbitMQ 故障时降级运行（直查
+  DB、跳过削峰），MySQL 或迁移未就绪则 readiness 返回 503。
+
+## 项目结构
+
+```text
+backend/
+├── app/
+│   ├── core/            # 异常、JSON 日志、健康检查、指标、限流、事件信封
+│   ├── models/          # ORM：用户/商品/库存/订单/outbox/虚拟道具/限购/盲盒
+│   ├── schemas/         # Pydantic 请求响应
+│   ├── repositories/    # 数据访问
+│   ├── services/        # 领域逻辑与事务
+│   ├── routers/         # HTTP 接口
+│   ├── tasks/           # Celery：关单、支付超时、outbox relay
+│   ├── consumers/       # AMQP 消费者（order.paid）
+│   ├── scripts/         # Lua 脚本（闸门/投影/限流）+ 投影重建 CLI
+│   └── main.py
+├── alembic/versions/    # 0001 users → 0009 user role
+├── scripts/             # init_db / seed_* / import_codes / replay_draws / grant_admin / chaos
+├── loadtest/            # 抢购与读多压测脚本（Python）+ k6 场景
+├── tests/{unit,integration}
+├── Dockerfile
+├── pyproject.toml
+├── requirements.txt / requirements-dev.txt
+docs/                    # 性能、压测、runbook
+infrastructure/          # MySQL 初始化、Prometheus 规则、Grafana 面板
+.github/workflows/ci.yml
+PLAN.md / PLAN_V5.md / PLAN_REVIEW.md / PROJECT_AUDIT.md
+docker-compose.yml
+Makefile
+```
+
+## 环境要求
+
+| 依赖 | 版本 / 说明 |
+|---|---|
+| Python | 3.12 或 3.13（`pyproject.toml` 限制 `<3.14`） |
+| MySQL | 8.0+（本地或容器） |
+| Redis | 7.x（本地或容器） |
+| RabbitMQ | 4.x（只跑单元测试/商品接口时可暂不启动；broker 用例会跳过） |
+| Docker | 可选，用于一键启动依赖或整套服务 |
+
+## 快速开始
+
+### 1. 克隆与安装依赖
 
 ```bash
-# 1. 建虚拟环境并装依赖
+git clone git@github.com:AyQx1205/XiongQiongZhouBian.git
+cd XiongQiongZhouBian
+
 python -m venv .venv
-.venv/Scripts/python.exe -m pip install -r backend/requirements.txt   # Windows
-# source .venv/bin/activate && pip install -r backend/requirements.txt  # macOS/Linux
+# Windows
+.venv\Scripts\activate
+# macOS / Linux
+# source .venv/bin/activate
 
-# 2. 配置（把 CHANGE_ME 换成你的 MySQL 密码）
+pip install -r backend/requirements.txt -r backend/requirements-dev.txt
+```
+
+### 2. 配置环境变量
+
+```bash
 cp backend/.env.example backend/.env
+# Windows: copy backend\.env.example backend\.env
+```
 
-# 3. 建库 + 建表
+编辑 `backend/.env`，至少把 `DATABASE_URL` / `TEST_DATABASE_URL` 中的 `CHANGE_ME`
+换成真实 MySQL 密码。完整字段见[环境变量](#环境变量)。
+
+### 3. 建库、迁移
+
+```bash
 cd backend
-../.venv/Scripts/python.exe -m scripts.init_db
-../.venv/Scripts/python.exe -m alembic upgrade head
+python -m scripts.init_db        # 创建 ecommerce / ecommerce_test
+python -m alembic upgrade head   # 应用 0001–0009
+```
 
-# 4. 启动
-../.venv/Scripts/python.exe -m uvicorn app.main:app --reload --port 8000
+### 4. 启动
+
+```bash
+cd backend
+python -m uvicorn app.main:app --reload --port 8000
 ```
 
 验证：
 
 ```bash
-curl localhost:8000/health          # 200，只探进程
-curl localhost:8000/health/ready    # 200，探 MySQL + 迁移
-curl localhost:8000/health/degraded # 200，探 Redis / RabbitMQ（软依赖）
-curl localhost:8000/metrics         # 200，Prometheus 指标（text/plain）
+curl http://127.0.0.1:8000/health          # 200，进程存活
+curl http://127.0.0.1:8000/health/ready    # 200，MySQL + 迁移就绪
+curl http://127.0.0.1:8000/health/degraded # 200，Redis / RabbitMQ 体检
 ```
 
-接口文档：<http://localhost:8000/docs>
+接口文档：<http://127.0.0.1:8000/docs>
 
-## 常用命令
+### 使用 Makefile（可选）
 
 ```bash
-cd backend
-../.venv/Scripts/python.exe -m pytest -q              # 全部测试
-../.venv/Scripts/python.exe -m pytest tests/unit -q   # 只跑不依赖 DB 的
-../.venv/Scripts/python.exe -m alembic upgrade head
-../.venv/Scripts/python.exe -m alembic downgrade -1
-../.venv/Scripts/python.exe -m alembic revision --autogenerate -m "描述"
+make env db-init migrate dev   # 准备环境、建库、迁移、启动
+make test                      # 全部测试
+make check                     # 与 CI 一致：lint + 格式 + 迁移漂移 + 测试
 ```
 
-Linux / CI 上装了 `make` 的话，根目录有等价的 `make db-init / migrate / test`；
-`make check` 与 CI 门禁完全一致（`make setup` 里的解释器路径是 Windows 的）。
+> `make setup` 只安装运行期依赖，且路径按 Windows 的 `.venv/Scripts` 编写；
+> 需要跑测试时先安装 `backend/requirements-dev.txt`。`make check` 里的
+> `alembic check` 要求开发库已迁移到最新版本。
 
-## 可观测性
+### 使用 Docker Compose（可选）
 
-应用在 `/metrics` 暴露 Prometheus 文本格式，不挂 `/api/v1`（抓取路径不该跟
-业务 API 一起升版本），也不进 OpenAPI。
+```bash
+cp .env.example .env    # 根目录，供 compose 插值
+docker compose up -d --wait
+docker compose ps
+```
 
-| 指标 | 类型 | 标签 | 说明 |
+容器启动时 app 会先执行 `alembic upgrade head`，再启动 uvicorn。
+
+## 环境变量
+
+`backend/.env.example` 是本地开发的最小集合；其余可调参数在
+[`backend/app/config.py`](backend/app/config.py) 中定义。
+
+| 变量 | 必需 | 说明 |
+|---|---|---|
+| `DATABASE_URL` | 是 | 主库连接串，`mysql+asyncmy://user:pass@host:3306/ecommerce?charset=utf8mb4` |
+| `TEST_DATABASE_URL` | 测试时 | 测试库连接串，集成测试会自行建库/建表 |
+| `REDIS_URL` | 是 | 业务缓存与库存投影，建议独立 DB（示例用 `/1`） |
+| `CELERY_BROKER_URL` | 是 | Celery broker，建议 `/0`，与业务缓存分库 |
+| `RABBITMQ_URL` | 事件链路 | AMQP 连接串，`amqp://user:pass@host:5672/`；不跑 relay/消费者时可暂不启动 broker |
+| `SECRET_KEY` | 生产必需 | JWT 签名密钥；不要使用示例值 |
+| `ALGORITHM` | 否 | JWT 算法，默认 `HS256` |
+| `PAYMENT_CALLBACK_SECRET` | 支付回调 | 桩网关的共享验签密钥 |
+| `VIRTUAL_CODE_PEPPER` | 虚拟道具 | 兑换码哈希盐；不要复用 `SECRET_KEY` |
+| `DEBUG` | 否 | 调试开关，默认 `false` |
+
+以下参数使用 `config.py` 默认值，按需通过环境变量覆盖：
+`ACCESS_TOKEN_EXPIRE_MINUTES`（30）、`REFRESH_TOKEN_EXPIRE_DAYS`（7）、
+`ADDRESS_PEPPER`、`RISK_ADDRESS_USER_LIMIT`（3）、`RISK_ADDRESS_WINDOW_DAYS`（30）、
+`DRAW_SEED_SECRET`、`REDEEM_RATE_LIMIT`（10）、`REDEEM_RATE_WINDOW_SECONDS`（60）。
+
+> `.env` 已被 `.gitignore` 忽略；生产环境请通过密钥管理注入，不要提交真实密码。
+
+## API 一览
+
+所有业务接口前缀为 `/api/v1`；除特别说明外都需要
+`Authorization: Bearer <access_token>`。Swagger 见 `/docs`。
+
+### 认证与用户
+
+| 方法 | 路径 | 权限 | 说明 |
 |---|---|---|---|
-| `http_requests_total` | counter | `method` `path` `status` | 请求量 / 错误率 |
-| `http_request_duration_seconds` | histogram | `method` `path` | 延迟分位，桶边界贴着 200ms 设 |
-| `http_requests_in_progress` | gauge | — | 在途数，比 QPS 更早暴露连接池打满 |
-| `stock_operations_total` | counter | `op` `result` | `reserve`/`release`/`settle` × `ok`/`insufficient`/`missing`/`replay`/`conflict`/`invalid` |
-| `stock_gate_decisions_total` | counter | `decision` | `pass`/`reject`/`fail_open` |
-| `cache_lookups_total` | counter | `state` | `hit`/`miss`/`null`/`error` |
-| `outbox_pending` | gauge | `status` | PENDING/SENT/FAILED 的行数，relay 积压一眼可见 |
-| `outbox_enqueued_total` | counter | `event_type` | 入队量；持续增长而 SENT 不动 = relay 或 broker 有问题 |
-| `outbox_published_total` | counter | `result` | `sent`/`retry`/`failed`，`retry` 涨说明 broker 不稳 |
-| `consumer_events_total` | counter | `queue` `result` | `ok`/`duplicate`/`failed`/`invalid`，`failed` 涨 = 有消息进 DLQ |
-| `db_pool_checked_out` | gauge | — | 借出的连接数；接近 `size + overflow` 时请求开始排队 |
-| `db_pool_size` / `db_pool_overflow` | gauge | — | 连接池容量与溢出，解释「P99 高但 CPU 低」 |
+| POST | `/auth/register` | 公开 | 注册，返回用户信息 |
+| POST | `/auth/login` | 公开 | OAuth2 密码模式，返回 access/refresh token |
+| GET | `/users/me` | 登录 | 当前用户 |
+| PATCH | `/users/me` | 登录 | 修改姓名 |
+| DELETE | `/users/me` | 登录 | 删除账号 |
+| GET | `/users/{user_id}` | 本人或管理员 | 他人返回 404，不泄露 id 是否存在 |
 
-三个容易写错的地方，代码里都有对应注释：
+### 商品
 
-1. **`path` 标签必须是路由模板**（`/api/v1/orders/{order_no}`）。写原始 URL
-   的话，一个订单一条时间序列，压测十分钟能把 TSDB 打爆。
-2. **命中率按「业务查询」计，不按 Redis 调用计**。`get_detail` 有双重检查和
-   抢占等待，按调用次数记会让分母虚大好几倍。
-3. **`fail_open` 与 `pass` 分开**。合并之后闸门失效在面板上看起来像「一切正常」。
+| 方法 | 路径 | 权限 | 说明 |
+|---|---|---|---|
+| GET | `/products` | 公开 | 分页列表，支持 `category` / `status` |
+| GET | `/products/{id}` | 公开 | 详情（走缓存三件套） |
+| GET | `/products/{id}/odds` | 公开 | 盲盒概率公示（含 `odds_version`） |
+| POST | `/products` | 管理员 | 创建商品与初始 SKU |
+| PATCH | `/products/{id}` | 管理员 | 部分更新 |
+| POST | `/products/{id}/skus` | 管理员 | 追加 SKU |
 
-起监控栈：
+### 订单与支付
 
-```bash
-docker compose up -d prometheus grafana
-# Prometheus  http://localhost:9090
-# Grafana     http://localhost:3000  （匿名只读，无需登录）
-```
+| 方法 | 路径 | 权限 | 说明 |
+|---|---|---|---|
+| POST | `/orders` | 登录 | 下单；必须带 `Idempotency-Key`（8–64 字符） |
+| GET | `/orders` | 登录 | 我的订单，按创建时间倒序分页 |
+| GET | `/orders/{order_no}` | 登录 | 订单详情；他人订单 404 |
+| POST | `/orders/{order_no}/cancel` | 登录 | 取消 `RESERVED` 订单并归还库存 |
+| POST | `/orders/{order_no}/pay` | 登录 | 发起支付；桩网关立即结算 |
+| POST | `/orders/{order_no}/pay/callback` | 签名 | 网关回调，`X-Payment-Signature` 验签 |
+| GET | `/orders/{order_no}/box` | 登录 | 盲盒开盒；支付前 `revealed=false` |
 
-Grafana 的数据源与面板都由 `infrastructure/grafana/provisioning/` 自动装载，
-面板定义在 `infrastructure/grafana/dashboards/ecommerce-overview.json`。
-UI 上的修改不会写回文件（`allowUiUpdates: false`）——面板的唯一真相是仓库。
+### 虚拟道具
 
-只用本机进程跑应用、监控起容器时，把 `prometheus.yml` 里的 target 改成
-`host.docker.internal:8000`（compose 里已加 `host-gateway`）。
+| 方法 | 路径 | 权限 | 说明 |
+|---|---|---|---|
+| POST | `/codes/redeem` | 登录 | 一次性核销兑换码；按用户限流 10 次/分钟 |
 
-## 目录结构
+### 健康检查与指标
 
-```
-backend/
-├── app/
-│   ├── core/              # 异常、结构化日志、健康检查、Prometheus 指标
-│   ├── models/            # ORM：用户 / 商品 / 库存 / 订单 / outbox / 虚拟道具 / 限购 / 盲盒
-│   ├── schemas/           # Pydantic 请求响应
-│   ├── repositories/      # 数据访问，只拼 SQL 不含业务判断
-│   ├── services/          # 业务逻辑 + 事务边界
-│   ├── tasks/             # Celery：超时关单 / 支付超时 / outbox relay
-│   ├── consumers/         # AMQP 消费者（order.paid）
-│   ├── routers/           # HTTP 层
-│   └── main.py
-├── alembic/versions/      # 0001 users → 0008 盲盒（用户/商品/交易/outbox/虚拟道具/限购）
-├── scripts/               # init_db / seed_* / import_codes / replay_draws
-└── tests/{unit,integration}
-docs/perf.md               # 十万级数据下的索引与耗时证据
-infrastructure/            # mysql 初始化 SQL、prometheus 抓取配置、grafana 面板
-```
-
-## 分层约定
-
-| 层 | 能做 | 不能做 |
+| 方法 | 路径 | 说明 |
 |---|---|---|
-| `routers` | 解析参数、调 service、返回 schema | 写 SQL、开事务 |
-| `services` | 业务规则、状态机、事务边界 | 拼 SQL、碰 HTTP 状态码 |
-| `repositories` | 查询拼装、`flush()` | 业务判断、`commit()` |
-| `models` | 表结构、关系 | 任何逻辑 |
+| GET | `/health` | liveness，只探进程 |
+| GET | `/health/ready` | readiness，MySQL + 迁移 |
+| GET | `/health/degraded` | 软依赖体检（Redis / RabbitMQ），恒 200 |
+| GET | `/metrics` | Prometheus 文本格式，不挂版本前缀 |
 
-事务边界 = 请求边界：`get_db` 在正常返回后 `commit`、异常时 `rollback`。
-service 只 `flush()`，不自己 `commit()`（T07 的预占事务是例外，它需要显式控制）。
-
-**投影为什么由 `session.info` 上的回调驱动**：Redis 库存投影必须在 `COMMIT`
-**之后**写，否则回滚会把投影写低、闸门开始误拒有货的 SKU。但路由层拿不到
-「提交完成」这一刻——事务边界在 `get_db` 里。所以 service 用
-`register_after_commit()` 登记回调，`get_db` 提交成功后统一执行（单个失败只告警）。
-
-## 当前进度
-
-| 阶段 | 任务 | 状态 |
-|---|---|---|
-| P0 基座 | T01 基础设施、T02 用户模块、T03 公共基座 | ✅ |
-| P1 商品与缓存 | T04 商品/SKU、T05 缓存三件套、T06 索引 | ✅ |
-| P2 库存与预占 | T07 交易模型、T08 Redis 闸门、T09 并发验证 | ✅ |
-| P3 订单与异步 | T10 订单接口、T11 支付桩、T12 取消与超时关单 | ✅ |
-| P3 订单与异步 | T13 Outbox + MQ 事件（v5 M1） | ✅ |
-| P3 订单与异步 | v5 M3 虚拟道具（码池 / 发码 / 核销） | ✅ |
-| P3 订单与异步 | v5 M4 限购与地址风控 | ✅ |
-| P3 订单与异步 | v5 M5 盲盒抽盒 | ✅ |
-| P3 订单与异步 | v5 M2 最小 RBAC（管理动作 + 用户详情） | ✅ |
-| P4 监控与压测 | v5 M6 压测 / 告警 / 演练 | ✅ |
-| P4 监控与压测 | T14 监控与健康检查 | ✅ |
-| P4 监控与压测 | T15 压测、T16 文档与 CI | ✅ CI 在 M0，压测/文档在 M6 |
-
-测试：**258 passed / 4 skipped**（42 单元 + 220 集成）。本地没起 RabbitMQ 时，
-broker 相关用例会自动 skip；CI 里有 service 容器，会实跑。
-核心验收 **200 并发抢 100 件，成交 100、超卖 0**。
-
-质量门禁（`.github/workflows/ci.yml`，本地等价命令 `make check`）：
-`ruff check` → `ruff format --check` → `alembic upgrade head && alembic check`
-→ `pytest -q`。迁移与模型的漂移、格式、静态检查、全部测试都在 CI 里强制。
-
-> M1 的 outbox 已落地：支付成功事件与订单同事务写入，由 relay 每 5s 投递，
-> 消费者按 `(consumer, event_id)` 幂等处理，失败进 `<queue>.dlq`。
-> `/metrics` 里的 `outbox_pending`、`outbox_published_total`、
-> `consumer_events_total` 会直接反映积压与消费结果。
-
-## 事件流（M1）
-
-```
-POST /orders/{no}/pay
-   └─ settle() 事务：PAYING→PAID + reserved→sold + INSERT outbox(PENDING)
-                                   │ commit
-                                   ▼
-                       relay（celery beat，每 5s）
-                 SELECT ... FOR UPDATE SKIP LOCKED
-                 → AMQP publish（publisher confirms）
-                 → status=SENT / 失败退避重试 / 5 次后 FAILED
-                                   │
-                                   ▼
-              exchange: ecommerce.events（topic, durable）
-                                   │ routing_key = order.paid
-                                   ▼
-              queue: q.order.paid（durable, x-dead-letter→q.order.paid.dlq）
-                                   │
-                                   ▼
-         consumer（python -m app.consumers.order_paid）
-         去重 → handler → 写 processed_events → ack；异常 → nack → DLQ
-```
-
-本地跑通这条链路（三个终端）：
-
-```bash
-make mq          # 只起 RabbitMQ 容器（本机 MySQL/Redis 已在跑）
-make worker      # Celery worker：执行 relay / 定时扫描
-make beat        # Celery beat：每 5s 触发 relay
-make consumer    # 事件消费者（前台运行）
-```
-
-不想起状态机时，也可以手工触发一次：`make task-relay`。
-
-## 虚拟道具（M3）
-
-虚拟道具的库存不是数量而是**序列号**：码池导入时只存 `sha256(pepper:code)`，
-发码时按 `UNUSED` 顺序取 N 个并原子改成 `ISSUED`，核销时 `ISSUED → REDEEMED`。
-「不超发」由 `code_hash` 唯一约束保证，「不重发」由 `virtual_deliveries` 主键
-保证，「不双花」由锁定读保证——三者都不依赖业务代码里的 if。
-
-```bash
-# 1. 给某个 SKU 导入码池（一行一个码）
-make codes-import SKU=<sku-uuid> FILE=./codes.txt NAME="限定皮肤"
-
-# 2. 正常下单支付后，order.paid 消费者自动发码
-# 3. 用户核销
-curl -X POST localhost:8000/api/v1/codes/redeem \
-  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
-  -d '{"code":"XXXX-XXXX"}'
-```
-
-| 接口 | 说明 |
-|---|---|
-| `POST /api/v1/codes/redeem` | 一次性核销；码不存在/不是你的 → 404，已使用/未发放 → 409，超频 → 429 |
-
-实现位置：`services/virtual.py`（发码/核销/导入）、`consumers/order_paid.py`
-（支付事件消费者）、`scripts/import_codes.py`（CLI）。
-
-## 限购与地址风控（M4）
-
-```jsonc
-// POST /api/v1/orders
-{
-  "items": [{"sku_id": "...", "qty": 2}],
-  "address": "北京市朝阳区..."   // 可选；只存 sha256(pepper:规范化地址)
-}
-```
-
-- **限购**：`products.max_per_user`（按商品聚合所有 SKU）。下单事务里先累加
-  `user_purchase_stats`、再回读校验，超限抛 409 并整单回滚；取消/超时关单
-  会把额度还回去。Redis 里 `limit:{product}:{user}` 只做前置拒绝，回写在
-  `COMMIT` 之后，挂了 fail-open。
-- **风控**：同一 `address_hash` + 同一商品 + 30 天内 ≥3 个**其他账号**下单，
-  第 4 个账号被拒绝（`RISK_ADDRESS_LIMIT`）。阈值与窗口在 `config.py` 可调。
-  这是启发式规则，宁可误伤家庭用户，也不放黄牛批量下单；接人工审核时把
-  “拒绝”换成“进队列”即可。
-
-**为什么先占用再校验**：并发下「读-判断-写」会让两个请求同时看到旧值；
-先累加再回读，只有一个能读到 `qty <= limit`，另一个整单回滚。和库存扣减
-是同一个模式。
-
-## 权限（M2）
-
-最小 RBAC：`users.role` 只有 `USER` / `ADMIN` 两档，管理员由运维命令授予
-（没有自助升级入口）。
+### 常用运维命令
 
 ```bash
 cd backend
-python -m scripts.grant_admin --email admin@example.com           # 授予
-python -m scripts.grant_admin --email admin@example.com --revoke  # 撤销
-```
 
-| 接口 | 权限 |
-|---|---|
-| `POST /products`、`PATCH /products/{id}`、`POST /products/{id}/skus` | 仅 `ADMIN` |
-| `GET /users/{id}` | 本人或 `ADMIN`；他人返回 404（不泄露 id 是否存在） |
-| 下单 / 支付 / 开盒 / 核销 | 登录用户 |
+# 授予管理员（之后才能调用商品写接口）
+python -m scripts.grant_admin --email admin@example.com
 
-角色**每请求从数据库读取**，而不是塞进 JWT：token 签发后角色被降级时，
-旧 token 不应该继续拥有管理权限。
-
-## 盲盒（M5）
-
-```bash
-# 1. 配置款式：名称:稀有度:权重:总数（概率 = 权重 / 权重和）
+# 配置盲盒款式：名称:稀有度:权重:总数
 python -m scripts.seed_blindbox --product <uuid> --sku <uuid> \
   --variant "常规款:COMMON:70:70" \
   --variant "稀有款:RARE:25:25" \
   --variant "隐藏款:HIDDEN:5:5"
 
-# 2. 概率公示
-curl localhost:8000/api/v1/products/<uuid>/odds
+# 导入虚拟道具码池（一行一个码）
+python -m scripts.import_codes --sku <uuid> --file codes.txt --name "限定皮肤"
 
-# 3. 下单 → 支付 → 开盒（支付前 revealed=false）
-curl localhost:8000/api/v1/orders/<order_no>/box -H "Authorization: Bearer $TOKEN"
-
-# 4. 复盘任意一笔抽盒：用落库的 seed 复算首抽
+# 复盘某笔盲盒订单
 python -m scripts.replay_draws --order <order_no>
 ```
 
-| 规则 | 实现 |
-|---|---|
-| 结果不可预测 | `seed = HMAC(draw_seed_secret, order_no:sku:seq)`，客户端拿不到密钥 |
-| 同单同结果 | seed 与结果都落库，重复查询不会重抽 |
-| 支付后才可见 | 预占时抽并落库，`/box` 在 `state != PAID` 时只返回 `revealed=false` |
-| 售罄重抽 | 首抽按全量权重；命中款售罄则从有库存款按权重顺延，`fallback_attempts` 留痕 |
-| 两层守恒 | `sum(box_variants.available) == inventory.available`，取消/超时两边一起还 |
-| 可审计 | 每次抽盒记录 seed、权重快照、概率版本，`replay_draws` 可复算 |
+## 后台任务与消息
 
-## 压测与演练（M6）
+| 组件 | 触发方式 | 作用 |
+|---|---|---|
+| `tasks/close_expired.py` | Celery beat，每 10s | 关闭超时未支付订单并归还库存 |
+| 同上 `pay_timeout` | Celery beat，每 10s | 处理支付超时：成功则重试结算，明确失败才退回 `RESERVED` |
+| `tasks/relay.py` | Celery beat，每 5s | 认领并投递 Outbox 事件，失败退避 |
+| `consumers/order_paid.py` | 常驻进程 | 消费 `order.paid`，为虚拟 SKU 发码 |
+
+事件通过 topic exchange `ecommerce.events` 投递，队列为 `q.order.paid`，
+失败消息进入 `q.order.paid.dlq`。本地运行：
 
 ```bash
-# 压测（独立库 + 独立端口；详见 docs/perf-load.md）
-make loadtest-prepare LOAD_BASE=http://127.0.0.1:8010
-make loadtest-flash   LOAD_BASE=http://127.0.0.1:8010 CONCURRENCY=200
-make loadtest-read    LOAD_BASE=http://127.0.0.1:8010 CONCURRENCY=10
-
-# 故障演练（需要 Docker；用系统 Python 执行，原因见 docs/runbook.md §9）
-make chaos SCENARIO=rabbit-down
-make chaos SCENARIO=redis-down
+make worker     # Celery worker
+make beat       # Celery beat
+make consumer   # 消费者（前台）
+make task-relay # 手工触发一轮 outbox 投递
 ```
 
-**200 并发抢 100 件**的实测：成交 100、被拒 100、超卖 0，库存守恒
-`0/100/0`（available/reserved/sold），吞吐约 97 req/s，p99 1.83s；
-瓶颈是「每个成功/被拒订单各一次 durable commit」，不是连接数。
-读路径（缓存命中 + 列表）10 并发下 p50 29ms、p99 312ms。完整数据与
-瓶颈分析见 `docs/perf-load.md`；告警与处置见 `docs/runbook.md`。
+## 测试
 
-演练判据：依赖停止期间 `/health/ready` 始终 200、`/health/degraded` 变红；
-Redis 停止时商品接口仍从 DB 返回 200；恢复后自动回绿。
+```bash
+cd backend
+python -m pytest -q                 # 全部
+python -m pytest tests/unit -q      # 不依赖 DB 的单元测试
+python -m pytest tests/integration -q
+```
 
-## 已实现的机制
+**当前结果（2026-12-08 实测）**：
 
-| 机制 | 位置 | 一句话说明 |
+- 共收集 **262** 个用例；
+- 本地未启动 RabbitMQ：**258 passed, 4 skipped**（4 个 broker 用例自动跳过）；
+- CI 中提供 MySQL/Redis/RabbitMQ service 容器：**262 个全部执行并通过**；
+- 覆盖范围：并发抢购与守恒不变式、幂等重放、状态机、Redis 闸门与投影、
+  Outbox/消费者、虚拟道具、限购、盲盒、RBAC、迁移一致性。
+
+CI（[.github/workflows/ci.yml](.github/workflows/ci.yml)）依次执行：
+`ruff check` → `ruff format --check` → `alembic upgrade head && alembic check`
+→ `pytest -q`。
+
+## 压测与故障演练
+
+压测脚本在 `backend/loadtest/`，详细数据与瓶颈分析见
+[docs/perf-load.md](docs/perf-load.md)。
+
+```bash
+cd backend
+# 建议使用独立库与独立端口
+DATABASE_URL='mysql+asyncmy://root:***@127.0.0.1:3306/ecommerce_loadtest?charset=utf8mb4'
+python -m scripts.init_db && python -m alembic upgrade head
+python -m uvicorn app.main:app --port 8010
+
+python -m loadtest.prepare --base-url http://127.0.0.1:8010 \
+  --stock 100 --users 200 --out loadtest/data.json
+python -m loadtest.flash_sale --requests 200 --concurrency 200 \
+  --config loadtest/data.json --report loadtest/flash_sale.json
+python -m loadtest.mixed_read --duration 10 --concurrency 10 \
+  --config loadtest/data.json --report loadtest/mixed_read.json
+```
+
+**实测（本机单进程，客户端与服务同机）**：
+
+- 200 并发抢 100 件：成交 100、拒绝 100、超卖 0；库存
+  `available/reserved/sold = 0/100/0`；吞吐约 96.6 req/s，p99 1.83s；
+- 读路径（缓存命中 + 列表）10 并发：p50 29ms、p99 312ms；
+- 瓶颈是数据库提交串行化，而不是连接数——详见压测报告。
+
+故障演练使用专用容器，不影响开发依赖：
+
+```bash
+python -m scripts.chaos --scenario rabbit-down --base-url http://127.0.0.1:8011
+python -m scripts.chaos --scenario redis-down  --base-url http://127.0.0.1:8011
+python -m scripts.chaos --scenario restore
+```
+
+## Docker 部署
+
+`docker-compose.yml` 编排 9 个容器：
+
+| 服务 | 端口（仅 127.0.0.1） | 说明 |
 |---|---|---|
-| 库存守恒 | `models/inventory.py` + DB CHECK | `available + reserved + sold = total`，绕过代码也改不坏 |
-| 原子扣减 | `services/inventory.py` | 单条 `UPDATE ... WHERE available >= N`，无锁无窗口 |
-| 只读闸门 | `scripts/gate.lua` | 零写命令，否决即终局；`FLUSHALL` 不影响正确性 |
-| 投影重建 | `services/projection.py` | 写后校验 `version`，防 SET 覆盖并发 `INCRBY` |
-| 空值兜底 | `scripts/project.lua` | `EXISTS` 守卫，不把缺失 Key 写成负数 |
-| 幂等下单 | `services/order.py` + `Idempotency-Key` | DB 唯一键兜底，冲突返回原订单；重放 200、新建 201 |
-| 事务性 Outbox | `services/outbox.py` + `tasks/relay.py` | 事件与业务同事务；`SKIP LOCKED` + 租约认领，confirm 后才标 SENT |
-| 幂等消费 | `consumers/base.py` | `(consumer, event_id)` 去重；handler 失败 nack 进 DLQ，不在消费者里死循环 |
-| 失败退避 | `tasks/relay.py` | 1/2/4/8s 指数退避，5 次后 `FAILED` 等人工，而不是无限重试 |
-| 序列号池 | `services/virtual.py` | 虚拟道具不超发由 `code_hash` 唯一约束保证，不靠计数器 |
-| 发码幂等 | `virtual_deliveries` | `(order_no, sku_id)` 主键，重投/重试只发一批 |
-| 一次性核销 | `services/virtual.py` | `FOR UPDATE` 锁定读 + `ISSUED→REDEEMED`，并发第二个请求 409 |
-| 核销限流 | `core/ratelimit.py` | Redis 固定窗口 10 次/分钟；Redis 挂时 fail-open |
-| 每人限购 | `services/limit.py` | 先占用再回读校验，超限整单回滚；取消/超时归还额度 |
-| 同地址风控 | `services/limit.py` | 地址只存哈希；同地址 + 同商品 30 天内 ≥3 个账号 → 拒绝 |
-| 限购缓存 | `PurchaseLimitGate` | Redis 只做前置拒绝，数据库是最终裁决；提交后才回写 |
-| 最小 RBAC | `dependencies.require_admin` | 商品/SKU 写接口仅管理员；用户详情本人或管理员，他人 404 |
-| 确定性抽盒 | `services/blindbox.py` | `HMAC(secret, order_no:sku:seq)`，同单同结果，客户端不可预测 |
-| 概率审计 | `box_draws` | 落 seed / 权重快照 / fallback_attempts，`replay_draws` 可复算 |
-| 两层库存 | `box_variants` + `inventory` | 盒子数与款式数同事务增减，取消时一起归还 |
-| 状态机 | `services/order.py` | 条件更新，`PAYING→CANCELLED` 被禁止 |
-| 缓存三件套 | `services/cache.py` | 空值缓存 / 互斥锁 / TTL 抖动，Redis 挂了直查 DB |
-| 提交后投影 | `database.register_after_commit` | 投影只在 `COMMIT` 成功后写，回滚不影响 Redis |
-| 越权保护 | `routers/orders.py` | 他人订单返回 404 而不是 403，不泄露存在性 |
-| 指标埋点 | `core/metrics.py` | `path` 用路由模板防时间序列爆炸；`/metrics` 不自统计 |
-| 两级健康检查 | `core/health.py` | `ready` 只看硬依赖；`degraded` 用真实 AMQP 握手（Docker 端口代理会骗过 TCP 探测） |
+| `mysql` | 3306 | MySQL 8，数据卷持久化 |
+| `redis` | 6379 | AOF 开启，`volatile-lru` |
+| `rabbitmq` | 5672 / 15672 | AMQP + 管理 UI |
+| `app` | 8000 | 启动时先跑 `alembic upgrade head` |
+| `celery-worker` | — | 执行定时扫描与 relay |
+| `celery-beat` | — | 每 5/10 秒派发任务（只允许一份） |
+| `consumer` | — | 常驻消费 `order.paid` |
+| `prometheus` | 9090 | 抓取 `/metrics` 并加载告警规则 |
+| `grafana` | 3000 | 预置数据源与两块面板 |
 
-## 设计文档
+```bash
+cp .env.example .env
+docker compose up -d --wait
+docker compose logs -f app
+docker compose down          # 保留数据卷
+docker compose down -v       # 连同数据卷一起清理
+```
 
-- `PLAN.md` —— 架构决策、数据模型、状态机、任务拆解
-- `PLAN_V5.md` —— v5 增量计划：outbox / 虚拟道具 / 限购 / 盲盒 / 压测
-- `docs/perf.md` —— 索引与查询性能的实测数据
-- `docs/perf-load.md` —— 并发压测：守恒校验、延迟基线、瓶颈分析
-- `docs/runbook.md` —— 告警 → 处置对照、常见故障、演练
-- `PROJECT_AUDIT.md` —— 对原始仓库的源码审计
+> 在部分 Windows 环境中 Docker Desktop 的端口转发依赖 `wsl.exe`，可能被安全策略
+> 拦截；此时可以只把依赖跑在容器里（`make mq`），应用本机运行。CI 使用 GitHub
+> Actions 的 service 容器，不受此限制。
 
-## Docker
+## 可观测性
 
-`docker-compose.yml` 编排 9 个容器：mysql / redis / rabbitmq / prometheus /
-grafana / app / celery-worker / celery-beat / consumer。
-当前 Windows 环境下 Docker Desktop 的端口转发依赖 `wsl.exe`，被安全策略拦截，
-宿主机端口建不起来，所以开发走本机进程。容器内通信是正常的。
+- **健康检查**：`/health`、`/health/ready`、`/health/degraded`；
+  `degraded` 对 RabbitMQ 做真实 AMQP 握手（避免端口代理造成的误报）。
+- **指标**：HTTP 请求量/延迟/在途数、库存操作、闸门决策、缓存命中、
+  outbox 积压与投递结果、消费结果、兑换码流转、数据库连接池。
+- **告警**：11 条规则，覆盖 5xx 比例、P99、在途堆积、闸门 fail-open、Outbox
+  积压/失败、消费失败、连接池饱和等，见
+  [rules.yml](infrastructure/prometheus/rules.yml)。
+- **面板**：`infrastructure/grafana/dashboards/` 下的交易链路与事件/数据库面板。
+- **日志**：JSON lines + `request_id`（响应头 `X-Request-ID` 回写，可用于串联）。
+
+## 已知限制与后续规划
+
+当前版本面向**演示与工程能力展示**，不是可直接收钱的生产系统：
+
+- 支付是桩实现（`PaymentGateway`），没有真实网关、退款与对账；回调只做固定
+  密钥验签，没有时间戳/nonce 防重放。
+- 收货地址只保存哈希，**无法用于发货**；没有物流、售后与管理端 UI
+  （商品/概率/码池通过 CLI 配置）。
+- 账号体系缺 refresh 端点、令牌吊销、密码找回与邮箱验证；登录没有频率限制。
+- 单实例假设：启动时全量重建投影、缺失检测协程与 Celery beat 都是单点；
+  无备份/PITR、无 MySQL/Redis/RabbitMQ 高可用。
+- 依赖没有 lock 文件，CI 只跑 Python 3.12；没有覆盖率门禁与类型检查。
+- 本地未启动 RabbitMQ 时，4 个 broker 用例会跳过（CI 中全跑）。
+- 仓库当前未包含 `LICENSE` 文件。
+
+如果继续推进，优先级建议：**真实支付与退款 → 地址/履约 → 账号安全
+（refresh/重置/登录限流）→ 备份与多实例 → 追踪与告警路由**。
+
+## 文档索引
+
+| 文档 | 内容 |
+|---|---|
+| [PLAN.md](PLAN.md) | v4 架构决策、数据模型、状态机与任务拆解 |
+| [PLAN_V5.md](PLAN_V5.md) | v5 增量计划与执行记录（Outbox、虚拟道具、限购、盲盒、压测） |
+| [docs/perf.md](docs/perf.md) | 十万级数据下的索引与查询耗时 |
+| [docs/perf-load.md](docs/perf-load.md) | 并发压测：守恒校验、延迟基线与瓶颈分析 |
+| [docs/runbook.md](docs/runbook.md) | 告警 → 处置对照、常见故障、演练 |
+| [PROJECT_AUDIT.md](PROJECT_AUDIT.md) | 对原始仓库的源码审计 |
+| [PLAN_REVIEW.md](PLAN_REVIEW.md) | v4 计划评审记录 |
+
+## License
+
+仓库当前**没有** `LICENSE` 文件，默认保留所有权利（All rights reserved）。
+如果希望他人复用或贡献，请先补充许可证（例如 MIT 或 Apache-2.0）再修改本节。
