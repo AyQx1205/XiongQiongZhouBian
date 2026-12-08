@@ -525,7 +525,54 @@ processed_events(event_id CHAR(36) PK, consumer VARCHAR(64), processed_at DATETI
 - 未做「整套/端盒不重复」玩法；需要按盒维护款式集合，属于玩法扩展而不是
   基础能力。
 
-### 下一步
+### M6 — 压测、告警与交付（✅ 2026-12-08）
 
-**M6 压测与交付**：Prometheus 告警规则、k6 三场景报告、故障演练脚本、
-`make demo` 与 README/runbook 收尾。
+| 提交 | 内容 |
+|---|---|
+| `43a7cf8` | 连接池指标；`rabbitmq` 探活改为真实 AMQP 握手 |
+| `ad5e2de` | 11 条 Prometheus 告警规则（HTTP / 交易 / 数据库） |
+| `b60c42c` | 压测脚本（抢购 / 读多）+ `docs/perf-load.md` 实测报告 |
+| `4c04e23` | 故障演练脚本 + `docs/runbook.md` |
+| `c455fb0` | 五分钟演示脚本 + `docs/demo.md` + Makefile 目标 |
+| （本次） | Grafana「事件与数据库」面板、README / PLAN 收尾 |
+
+**实现要点**
+
+- 告警与处置一一对应：`rules.yml` 每条规则在 `runbook.md` 都有段落，
+  没有处置办法的告警不加。
+- 探活改成真实 AMQP 握手：Docker Desktop 的端口代理在容器停止后仍接受
+  TCP，端口探测会误报「RabbitMQ 正常」，直到消息积压。
+- 压测脚本跑完直接查库校验守恒与成交数，失败退出码非 0（可接 nightly）。
+- 故障演练使用**专用容器**（RabbitMQ 5673 / Redis 6381），不碰开发依赖。
+
+**验收结果**
+
+- `pytest -q`：**256 passed**（42 单元 + 214 集成），0 skipped。
+- 压测：200 并发抢 100 → 成交 100 / 拒绝 100 / 超卖 0，库存
+  `0/100/0`；吞吐 96.6 req/s，p99 1.83s。读路径 10 并发 p50 29ms、
+  p99 312ms。完整数据在 `docs/perf-load.md`。
+- 演练（真实容器，已执行并恢复）：
+  - RabbitMQ 停止 → `degraded` 报 `error: TimeoutError`，`ready` 仍 200，
+    恢复后自动回绿；
+  - Redis 停止 → 商品列表仍 200（fail-open 回源 DB），恢复后自动回绿。
+- 演示脚本跑通 8 个步骤：限购 → 幂等 → 支付 → 开盒 → outbox → relay →
+  发码 → 核销（首次 200 / 重复 409）。
+
+**遗留**
+
+- 未验证多进程/多实例（uvicorn workers、多 app 容器）下的行为；
+- 压测客户端与服务同机，延迟包含客户端开销，不能当容量结论；
+- Grafana 只补了事件与数据库面板，未做告警规则的可视化对照；
+- `scripts/chaos.py` 若用 IDE 自带 Python 运行可能无法访问 Docker 命名
+  管道，改用系统 Python（已写进 runbook §9）。
+
+### v5 完成情况
+
+| 里程碑 | 状态 | 提交 | 测试 |
+|---|---|---|---|
+| M0 收口与门禁 | ✅ | 10 | 187 |
+| M1 Outbox + RabbitMQ | ✅ | 5 | 213 |
+| M3 虚拟道具 | ✅ | 5 | 235 |
+| M4 限购与风控 | ✅ | 3 | 246 |
+| M5 盲盒 | ✅ | 3 | 256 |
+| M6 压测与交付 | ✅ | 7 | 256 |

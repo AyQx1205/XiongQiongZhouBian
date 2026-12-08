@@ -73,6 +73,8 @@ Linux / CI 上装了 `make` 的话，根目录有等价的 `make db-init / migra
 | `outbox_enqueued_total` | counter | `event_type` | 入队量；持续增长而 SENT 不动 = relay 或 broker 有问题 |
 | `outbox_published_total` | counter | `result` | `sent`/`retry`/`failed`，`retry` 涨说明 broker 不稳 |
 | `consumer_events_total` | counter | `queue` `result` | `ok`/`duplicate`/`failed`/`invalid`，`failed` 涨 = 有消息进 DLQ |
+| `db_pool_checked_out` | gauge | — | 借出的连接数；接近 `size + overflow` 时请求开始排队 |
+| `db_pool_size` / `db_pool_overflow` | gauge | — | 连接池容量与溢出，解释「P99 高但 CPU 低」 |
 
 三个容易写错的地方，代码里都有对应注释：
 
@@ -148,8 +150,9 @@ service 只 `flush()`，不自己 `commit()`（T07 的预占事务是例外，�
 | P3 订单与异步 | v5 M3 虚拟道具（码池 / 发码 / 核销） | ✅ |
 | P3 订单与异步 | v5 M4 限购与地址风控 | ✅ |
 | P3 订单与异步 | v5 M5 盲盒抽盒 | ✅ |
+| P4 监控与压测 | v5 M6 压测 / 告警 / 演练 / 演示 | ✅ |
 | P4 监控与压测 | T14 监控与健康检查 | ✅ |
-| P4 监控与压测 | T15 压测、T16 文档与 CI | 🟡 CI 已完成（v5 M0） |
+| P4 监控与压测 | T15 压测、T16 文档与 CI | ✅ CI 在 M0，压测/文档在 M6 |
 
 测试：**256 passing**（42 单元 + 214 集成）。核心验收 **200 并发抢 100 件，成交 100、超卖 0**。
 
@@ -272,6 +275,31 @@ python -m scripts.replay_draws --order <order_no>
 | 两层守恒 | `sum(box_variants.available) == inventory.available`，取消/超时两边一起还 |
 | 可审计 | 每次抽盒记录 seed、权重快照、概率版本，`replay_draws` 可复算 |
 
+## 压测、演练与演示（M6）
+
+```bash
+# 压测（独立库 + 独立端口；详见 docs/perf-load.md）
+make loadtest-prepare LOAD_BASE=http://127.0.0.1:8010
+make loadtest-flash   LOAD_BASE=http://127.0.0.1:8010 CONCURRENCY=200
+make loadtest-read    LOAD_BASE=http://127.0.0.1:8010 CONCURRENCY=10
+
+# 故障演练（需要 Docker；用系统 Python 执行，原因见 docs/runbook.md §9）
+make chaos SCENARIO=rabbit-down
+make chaos SCENARIO=redis-down
+
+# 五分钟业务演示（需要服务已在 8000 运行）
+make demo
+```
+
+**200 并发抢 100 件**的实测：成交 100、被拒 100、超卖 0，库存守恒
+`0/100/0`（available/reserved/sold），吞吐约 97 req/s，p99 1.83s；
+瓶颈是「每个成功/被拒订单各一次 durable commit」，不是连接数。
+读路径（缓存命中 + 列表）10 并发下 p50 29ms、p99 312ms。完整数据与
+瓶颈分析见 `docs/perf-load.md`；告警与处置见 `docs/runbook.md`。
+
+演练判据：依赖停止期间 `/health/ready` 始终 200、`/health/degraded` 变红；
+Redis 停止时商品接口仍从 DB 返回 200；恢复后自动回绿。
+
 ## 已实现的机制
 
 | 机制 | 位置 | 一句话说明 |
@@ -300,13 +328,16 @@ python -m scripts.replay_draws --order <order_no>
 | 提交后投影 | `database.register_after_commit` | 投影只在 `COMMIT` 成功后写，回滚不影响 Redis |
 | 越权保护 | `routers/orders.py` | 他人订单返回 404 而不是 403，不泄露存在性 |
 | 指标埋点 | `core/metrics.py` | `path` 用路由模板防时间序列爆炸；`/metrics` 不自统计 |
-| 三级健康检查 | `core/health.py` | `ready` 只看硬依赖；Redis 挂了绝不能让 LB 摘流量 |
+| 两级健康检查 | `core/health.py` | `ready` 只看硬依赖；`degraded` 用真实 AMQP 握手（Docker 端口代理会骗过 TCP 探测） |
 
 ## 设计文档
 
 - `PLAN.md` —— 架构决策、数据模型、状态机、任务拆解
-- `PLAN_V5.md` —— v5 增量计划：outbox / 虚拟道具 / 限购 / 盲盒
+- `PLAN_V5.md` —— v5 增量计划：outbox / 虚拟道具 / 限购 / 盲盒 / 压测
 - `docs/perf.md` —— 索引与查询性能的实测数据
+- `docs/perf-load.md` —— 并发压测：守恒校验、延迟基线、瓶颈分析
+- `docs/runbook.md` —— 告警 → 处置对照、常见故障、演练与演示
+- `docs/demo.md` —— 五分钟演示脚本与讲解点
 - `PROJECT_AUDIT.md` —— 对原始仓库的源码审计
 
 ## Docker
