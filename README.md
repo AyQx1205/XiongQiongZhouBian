@@ -1,6 +1,7 @@
 # 游戏周边限量发售平台
 
 [![CI](https://github.com/AyQx1205/XiongQiongZhouBian/actions/workflows/ci.yml/badge.svg)](https://github.com/AyQx1205/XiongQiongZhouBian/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 一个面向**游戏周边限量发售**场景的后端：手办、盲盒、虚拟道具在同一套交易内核上
 完成「限量、防超卖、防黄牛、支付后发码/开盒」的完整闭环。
@@ -540,7 +541,6 @@ docker compose down -v       # 连同数据卷一起清理
   无备份/PITR、无 MySQL/Redis/RabbitMQ 高可用。
 - 依赖没有 lock 文件，CI 只跑 Python 3.12；没有覆盖率门禁与类型检查。
 - 本地未启动 RabbitMQ 时，4 个 broker 用例会跳过（CI 中全跑）。
-- 仓库当前未包含 `LICENSE` 文件。
 
 如果继续推进，优先级建议：**真实支付与退款 → 地址/履约 → 账号安全
 （refresh/重置/登录限流）→ 备份与多实例 → 追踪与告警路由**。
@@ -559,5 +559,7 @@ docker compose down -v       # 连同数据卷一起清理
 
 ## License
 
-仓库当前**没有** `LICENSE` 文件，默认保留所有权利（All rights reserved）。
-如果希望他人复用或贡献，请先补充许可证（例如 MIT 或 Apache-2.0）再修改本节。
+本项目采用 [MIT License](LICENSE)，Copyright (c) 2026 AyQx1205。
+
+你可以自由使用、修改、分发本项目的代码，包括商业用途；保留版权声明与许可声明即可。
+软件按「原样」提供，不附带任何明示或暗示的担保。
