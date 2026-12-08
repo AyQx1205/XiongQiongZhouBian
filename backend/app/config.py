@@ -42,6 +42,10 @@ class Settings(BaseSettings):
     # 桩里退化成共享密钥——形状对了，换实现时只改 `_verify_signature`。
     payment_callback_secret: str = "stub-callback-secret"
 
+    # 虚拟道具兑换码的哈希盐。**不要复用 SECRET_KEY**：将来轮换 JWT 密钥
+    # 不该让整库兑换码失效。生产必须从密钥管理注入。
+    virtual_code_pepper: str = "dev-code-pepper"
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

@@ -10,8 +10,15 @@ from app.models.order import Order, OrderItem, OrderState
 from app.models.outbox import Outbox, OutboxStatus, ProcessedEvent
 from app.models.product import Product, ProductStatus, Sku
 from app.models.user import User
+from app.models.virtual import (
+    CodeStatus,
+    VirtualCode,
+    VirtualCodePool,
+    VirtualDelivery,
+)
 
 __all__ = [
+    "CodeStatus",
     "IdempotencyKey",
     "Inventory",
     "Order",
@@ -24,4 +31,7 @@ __all__ = [
     "ProductStatus",
     "Sku",
     "User",
+    "VirtualCode",
+    "VirtualCodePool",
+    "VirtualDelivery",
 ]
