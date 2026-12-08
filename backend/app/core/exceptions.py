@@ -108,6 +108,11 @@ class ConflictError(AppError):
     code = "CONFLICT"
 
 
+class TooManyRequestsError(AppError):
+    status_code = HTTP_429_TOO_MANY_REQUESTS
+    code = "TOO_MANY_REQUESTS"
+
+
 def _request_id(request: Request) -> str:
     return getattr(request.state, "request_id", "-")
 

@@ -34,7 +34,7 @@ from app.core.metrics import (
     metrics_endpoint,
 )
 from app.database import SessionLocal, engine
-from app.routers import auth, orders, products, users
+from app.routers import auth, codes, orders, products, users
 from app.services.projection import StockProjection
 
 setup_logging("DEBUG" if settings.debug else "INFO")
@@ -96,4 +96,5 @@ api_v1.include_router(auth.router)
 api_v1.include_router(users.router)
 api_v1.include_router(products.router)
 api_v1.include_router(orders.router)
+api_v1.include_router(codes.router)
 app.include_router(api_v1)

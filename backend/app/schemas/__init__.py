@@ -29,8 +29,11 @@ from app.schemas.user import (
     UserResponse,
     UserUpdate,
 )
+from app.schemas.virtual import CodeRedeemRequest, CodeRedeemResponse
 
 __all__ = [
+    "CodeRedeemRequest",
+    "CodeRedeemResponse",
     "LoginRequest",
     "MessageResponse",
     "OrderCreate",

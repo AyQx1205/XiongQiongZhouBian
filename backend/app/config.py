@@ -46,6 +46,11 @@ class Settings(BaseSettings):
     # 不该让整库兑换码失效。生产必须从密钥管理注入。
     virtual_code_pepper: str = "dev-code-pepper"
 
+    # 核销频率限制（Redis 固定窗口）。10 次/分钟对正常用户足够，
+    # 同时把「拿一个码反复猜」的成本抬到不可接受。
+    redeem_rate_limit: int = 10
+    redeem_rate_window_seconds: int = 60
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
