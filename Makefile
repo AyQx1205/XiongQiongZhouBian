@@ -1,7 +1,7 @@
 .PHONY: setup env db-init dev migrate migrate-down revision \
         test test-unit test-integration lint fmt check \
         worker beat consumer task-close-expired task-relay \
-        codes-import demo chaos loadtest-prepare loadtest-flash loadtest-read \
+        codes-import chaos loadtest-prepare loadtest-flash loadtest-read \
         grant-admin mq up down logs ps clean
 
 # 优先用项目内虚拟环境的解释器：直接 `python` 在 Windows 上容易命中
@@ -14,8 +14,7 @@ PY := $(if $(wildcard backend/$(PY_WIN)),$(PY_WIN),$(PY_NIX))
 # 运行在受限容器里，子进程打不开 npipe（见 docs/runbook.md §9）。
 PY_SYS ?= python
 
-# 演示 / 压测的默认目标
-BASE_URL ?= http://127.0.0.1:8000
+# 压测 / 演练的默认目标
 LOAD_BASE ?= http://127.0.0.1:8010
 STOCK ?= 100
 USERS ?= 200
@@ -116,11 +115,7 @@ grant-admin:
 	cd backend && $(PY) -m scripts.grant_admin --email $(EMAIL) \
 		$(if $(REVOKE),--revoke)
 
-# ─── 演示 / 压测 / 演练（M6）─────────────────────────────
-
-# 五分钟业务演示（需要服务已在 BASE_URL 运行）
-demo:
-	cd backend && $(PY) -m scripts.demo --base-url $(BASE_URL)
+# ─── 压测 / 演练（M6）─────────────────────────────────────
 
 # 故障演练：make chaos SCENARIO=rabbit-down|redis-down|restore
 chaos:

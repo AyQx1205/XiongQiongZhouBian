@@ -54,7 +54,7 @@
 1. `alembic check`、CI、`make lint` 全绿，**任何 PR 不可绕过**。
 2. 一条真实的 MQ 链路：`order.paid` → 消费者 → 虚拟道具发放，**broker 宕机不丢单、重复投递不重发**。
 3. 三个领域能力：虚拟道具序列号池、限购、盲盒抽盒（含概率审计）。
-4. 一份可复现的压测报告 + 5 分钟演示脚本 `make demo`。
+4. 一份可复现的压测报告（脚本 + 实测结论）。
 
 ### 2.2 非目标
 
@@ -230,17 +230,6 @@ processed_events(event_id CHAR(36) PK, consumer VARCHAR(64), processed_at DATETI
 | M6-1 | Prometheus 告警规则：5xx 比例、p99>200ms、`outbox_pending>0` 持续 5m、DLQ>0、连接池饱和、闸门 fail-open 比例 | `infrastructure/prometheus/rules.yml` + 面板补 4 块 | 1.0 |
 | M6-2 | k6 脚本三个场景（抢购 / 支付 / 读混合）+ 报告进 `docs/perf.md` | `loadtest/*.js` + 报告 | 1.5 |
 | M6-3 | 故障演练脚本：停 Redis / 停 RabbitMQ / 造慢查询，记录表现与恢复时间 | `scripts/chaos.sh` + `docs/runbook.md` | 0.5 |
-| M6-4 | `make demo` 演示脚本 + README 更新（架构图、失败模式表、限制与取舍） | 脚本 + 文档 | 1.5 |
-
-**`make demo` 剧本（5 分钟）**
-
-1. 起 mysql/redis/rabbitmq → 导入 100 件盲盒、50 个码。
-2. 200 并发抢购 → 100 成交、0 超卖（看面板）。
-3. 同 `Idempotency-Key` 重试 → 200 同单；超限购 → 409。
-4. 支付 → `order.paid` 事件 → 发码 → 核销。
-5. `docker stop rabbitmq` → 再支付成功 → 看积压；恢复 → 自动追平。
-6. `docker stop redis` → 下单仍成功、延迟上升（fail-open 生效）。
-7. 收起：Grafana 面板 + `docs/runbook.md` 的失败模式表。
 
 ---
 
@@ -533,7 +522,7 @@ processed_events(event_id CHAR(36) PK, consumer VARCHAR(64), processed_at DATETI
 | `ad5e2de` | 11 条 Prometheus 告警规则（HTTP / 交易 / 数据库） |
 | `b60c42c` | 压测脚本（抢购 / 读多）+ `docs/perf-load.md` 实测报告 |
 | `4c04e23` | 故障演练脚本 + `docs/runbook.md` |
-| `c455fb0` | 五分钟演示脚本 + `docs/demo.md` + Makefile 目标 |
+| `c455fb0` | 五分钟演示脚本（已按需求移除，历史提交可找回） |
 | （本次） | Grafana「事件与数据库」面板、README / PLAN 收尾 |
 
 **实现要点**
@@ -555,10 +544,10 @@ processed_events(event_id CHAR(36) PK, consumer VARCHAR(64), processed_at DATETI
   - RabbitMQ 停止 → `degraded` 报 `error: TimeoutError`，`ready` 仍 200，
     恢复后自动回绿；
   - Redis 停止 → 商品列表仍 200（fail-open 回源 DB），恢复后自动回绿。
-- 演示脚本跑通 8 个步骤：限购 → 幂等 → 支付 → 开盒 → outbox → relay →
-  发码 → 核销（首次 200 / 重复 409）。
 
 **遗留**
+
+- 五分钟演示脚本已按需求移除（`c455fb0` 在历史中可找回）；
 
 - 未验证多进程/多实例（uvicorn workers、多 app 容器）下的行为；
 - 压测客户端与服务同机，延迟包含客户端开销，不能当容量结论；

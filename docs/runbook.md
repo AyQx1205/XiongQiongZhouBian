@@ -115,16 +115,13 @@ RESERVED」；网关不可达时保持 PAYING（宁可多等一轮）。手工�
   而不是反向改代码。
 - 容器：`docker compose up -d --wait`；只起依赖：`make mq`。
 
-## 9. 演练与演示
+## 9. 故障演练
 
 ```bash
-# 故障演练（需要 Docker；用系统 Python，见下）
+# 需要 Docker；用系统 Python（原因见下方说明）
 python -m scripts.chaos --scenario rabbit-down --base-url http://127.0.0.1:8011
 python -m scripts.chaos --scenario redis-down  --base-url http://127.0.0.1:8011
 python -m scripts.chaos --scenario restore
-
-# 五分钟业务演示（需要服务已启动）
-python -m scripts.demo --base-url http://127.0.0.1:8000
 ```
 
 > 本机若用 IDE 自带的 Python 启动脚本，可能出现「Python 子进程无法访问
@@ -141,6 +138,5 @@ make dev                   # 本机起服务
 make worker / beat / consumer
 make task-relay            # 手工投递 outbox
 make task-close-expired    # 手工跑超时关单/支付超时
-make demo                  # 五分钟演示（需先 make dev）
 make logs / ps             # compose 状态
 ```

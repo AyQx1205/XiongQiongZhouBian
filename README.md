@@ -152,7 +152,7 @@ service 只 `flush()`，不自己 `commit()`（T07 的预占事务是例外，�
 | P3 订单与异步 | v5 M4 限购与地址风控 | ✅ |
 | P3 订单与异步 | v5 M5 盲盒抽盒 | ✅ |
 | P3 订单与异步 | v5 M2 最小 RBAC（管理动作 + 用户详情） | ✅ |
-| P4 监控与压测 | v5 M6 压测 / 告警 / 演练 / 演示 | ✅ |
+| P4 监控与压测 | v5 M6 压测 / 告警 / 演练 | ✅ |
 | P4 监控与压测 | T14 监控与健康检查 | ✅ |
 | P4 监控与压测 | T15 压测、T16 文档与 CI | ✅ CI 在 M0，压测/文档在 M6 |
 
@@ -299,7 +299,7 @@ python -m scripts.replay_draws --order <order_no>
 | 两层守恒 | `sum(box_variants.available) == inventory.available`，取消/超时两边一起还 |
 | 可审计 | 每次抽盒记录 seed、权重快照、概率版本，`replay_draws` 可复算 |
 
-## 压测、演练与演示（M6）
+## 压测与演练（M6）
 
 ```bash
 # 压测（独立库 + 独立端口；详见 docs/perf-load.md）
@@ -310,9 +310,6 @@ make loadtest-read    LOAD_BASE=http://127.0.0.1:8010 CONCURRENCY=10
 # 故障演练（需要 Docker；用系统 Python 执行，原因见 docs/runbook.md §9）
 make chaos SCENARIO=rabbit-down
 make chaos SCENARIO=redis-down
-
-# 五分钟业务演示（需要服务已在 8000 运行）
-make demo
 ```
 
 **200 并发抢 100 件**的实测：成交 100、被拒 100、超卖 0，库存守恒
@@ -361,8 +358,7 @@ Redis 停止时商品接口仍从 DB 返回 200；恢复后自动回绿。
 - `PLAN_V5.md` —— v5 增量计划：outbox / 虚拟道具 / 限购 / 盲盒 / 压测
 - `docs/perf.md` —— 索引与查询性能的实测数据
 - `docs/perf-load.md` —— 并发压测：守恒校验、延迟基线、瓶颈分析
-- `docs/runbook.md` —— 告警 → 处置对照、常见故障、演练与演示
-- `docs/demo.md` —— 五分钟演示脚本与讲解点
+- `docs/runbook.md` —— 告警 → 处置对照、常见故障、演练
 - `PROJECT_AUDIT.md` —— 对原始仓库的源码审计
 
 ## Docker
