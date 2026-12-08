@@ -394,3 +394,38 @@ processed_events(event_id CHAR(36) PK, consumer VARCHAR(64), processed_at DATETI
 - 锁文件（`uv.lock` / `poetry.lock`）尚未生成：当前环境无法安装 `uv`/`poetry`，
   暂以「两份清单逐字一致 + 一致性测试」兜底，等能联网时补。
 - `.github/workflows/.gitkeep` 因文件权限无法删除，保留无影响。
+
+### M1 — Outbox + RabbitMQ（✅ 2026-12-08）
+
+| 提交 | 内容 |
+|---|---|
+| `34e8c54` | outbox / processed_events 表、迁移 0005、aio-pika 依赖 |
+| `7687406` | 事件信封（`core/events.py`）、`enqueue()`、入队指标 |
+| `ad88e64` | relay：`SKIP LOCKED` + 租约 + publisher confirms + 指数退避 |
+| `d3b634c` | 消费者框架 + `order.paid` 接入 + 端到端测试 |
+
+**实现要点**
+
+- 事件与业务同事务：`settle()` 里 `enqueue()`，回滚则事件一起消失。
+- relay 用 `next_attempt_at` 当租约（60s），worker 崩溃后自动接手；
+  失败 1/2/4/8s 退避，5 次后 `FAILED`。
+- `publisher_confirms=True`：broker ack 之后才标 SENT，避免「写进缓冲区
+  就丢」。
+- 消费端手动 ack、`(consumer, event_id)` 去重、异常 `nack` 进
+  `<queue>.dlq`；不在消费者内做无限重试。
+- compose 新增 `consumer` 容器；Makefile 新增 `consumer` / `task-relay`。
+
+**验收结果**
+
+- `pytest -q`：**213 passed**（41 单元 + 172 集成），0 skipped（RabbitMQ 在线）。
+- 端到端用例覆盖：支付 → outbox(PENDING) → relay → 队列 → 消费 → SENT。
+- 真实 broker 用例同时验证 publisher confirms、精确路由、坏 broker 快速失败。
+- `ruff` / `alembic check` 全绿（迁移一致性测试包含 0005）。
+
+**遗留**
+
+- 消费失败的重试目前只有「一次入 DLQ」，没有延迟重试队列（TTL + DLX）。
+  等 M3 的发码消费者落地、确认重试策略需求后再加，避免为演示而过早引入
+  第二套调度机制。
+- relay 与消费者目前都在 compose 里单实例运行；多实例的公平性与顺序性
+  不在本期范围（事件本身不要求全局顺序）。

@@ -1,6 +1,6 @@
 .PHONY: setup env db-init dev migrate migrate-down revision \
         test test-unit test-integration lint fmt check \
-        worker beat task-close-expired mq \
+        worker beat consumer task-close-expired task-relay mq \
         up down logs ps clean
 
 # 优先用项目内虚拟环境的解释器：直接 `python` 在 Windows 上容易命中
@@ -81,6 +81,16 @@ task-close-expired:
 	cd backend && $(PY) -c "import asyncio; \
 from app.tasks.close_expired import close_expired; \
 print(asyncio.run(close_expired()))"
+
+# 手工跑一次 outbox relay：不启动 celery 也能把 PENDING 事件投出去
+task-relay:
+	cd backend && $(PY) -c "import asyncio; \
+from app.tasks.relay import relay_outbox; \
+print(asyncio.run(relay_outbox()))"
+
+# 事件消费者（常驻进程，前台运行；Ctrl+C 结束）
+consumer:
+	cd backend && $(PY) -m app.consumers.order_paid
 
 # ─── Docker（可选：端口转发正常时再用）────────────────────
 

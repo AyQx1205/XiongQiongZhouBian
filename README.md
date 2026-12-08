@@ -69,7 +69,10 @@ Linux / CI 上装了 `make` 的话，根目录有等价的 `make db-init / migra
 | `stock_operations_total` | counter | `op` `result` | `reserve`/`release`/`settle` × `ok`/`insufficient`/`missing`/`replay`/`conflict`/`invalid` |
 | `stock_gate_decisions_total` | counter | `decision` | `pass`/`reject`/`fail_open` |
 | `cache_lookups_total` | counter | `state` | `hit`/`miss`/`null`/`error` |
-| `outbox_pending` | gauge | `status` | T13 建表后自动出数，之前恒为 0 且不查库 |
+| `outbox_pending` | gauge | `status` | PENDING/SENT/FAILED 的行数，relay 积压一眼可见 |
+| `outbox_enqueued_total` | counter | `event_type` | 入队量；持续增长而 SENT 不动 = relay 或 broker 有问题 |
+| `outbox_published_total` | counter | `result` | `sent`/`retry`/`failed`，`retry` 涨说明 broker 不稳 |
+| `consumer_events_total` | counter | `queue` `result` | `ok`/`duplicate`/`failed`/`invalid`，`failed` 涨 = 有消息进 DLQ |
 
 三个容易写错的地方，代码里都有对应注释：
 
@@ -104,7 +107,8 @@ backend/
 │   ├── schemas/           # Pydantic 请求响应
 │   ├── repositories/      # 数据访问，只拼 SQL 不含业务判断
 │   ├── services/          # 业务逻辑 + 事务边界
-│   ├── tasks/             # Celery：超时关单 / 支付超时
+│   ├── tasks/             # Celery：超时关单 / 支付超时 / outbox relay
+│   ├── consumers/         # AMQP 消费者（order.paid）
 │   ├── routers/           # HTTP 层
 │   └── main.py
 ├── alembic/versions/      # 0001 users → 0002 products → 0003 索引 → 0004 交易表
@@ -140,19 +144,54 @@ service 只 `flush()`，不自己 `commit()`（T07 的预占事务是例外，�
 | P1 商品与缓存 | T04 商品/SKU、T05 缓存三件套、T06 索引 | ✅ |
 | P2 库存与预占 | T07 交易模型、T08 Redis 闸门、T09 并发验证 | ✅ |
 | P3 订单与异步 | T10 订单接口、T11 支付桩、T12 取消与超时关单 | ✅ |
-| P3 订单与异步 | T13 Outbox + MQ 事件（v5 M1） | 🔄 进行中 |
+| P3 订单与异步 | T13 Outbox + MQ 事件（v5 M1） | ✅ |
 | P4 监控与压测 | T14 监控与健康检查 | ✅ |
 | P4 监控与压测 | T15 压测、T16 文档与 CI | 🟡 CI 已完成（v5 M0） |
 
-测试：**187 passing**（36 单元 + 151 集成）。核心验收 **200 并发抢 100 件，成交 100、超卖 0**。
+测试：**213 passing**（41 单元 + 172 集成）。核心验收 **200 并发抢 100 件，成交 100、超卖 0**。
 
 质量门禁（`.github/workflows/ci.yml`，本地等价命令 `make check`）：
 `ruff check` → `ruff format --check` → `alembic upgrade head && alembic check`
 → `pytest -q`。迁移与模型的漂移、格式、静态检查、全部测试都在 CI 里强制。
 
-> T13 的实现分两半：outbox 表与「事件同事务写入」不依赖 broker，可以和
-> publisher / consumer 分开做。当前状态是「等 RabbitMQ 就绪」——`/metrics`
-> 里的 `outbox_pending` 会在这张表建好之后自动开始出数。
+> M1 的 outbox 已落地：支付成功事件与订单同事务写入，由 relay 每 5s 投递，
+> 消费者按 `(consumer, event_id)` 幂等处理，失败进 `<queue>.dlq`。
+> `/metrics` 里的 `outbox_pending`、`outbox_published_total`、
+> `consumer_events_total` 会直接反映积压与消费结果。
+
+## 事件流（M1）
+
+```
+POST /orders/{no}/pay
+   └─ settle() 事务：PAYING→PAID + reserved→sold + INSERT outbox(PENDING)
+                                   │ commit
+                                   ▼
+                       relay（celery beat，每 5s）
+                 SELECT ... FOR UPDATE SKIP LOCKED
+                 → AMQP publish（publisher confirms）
+                 → status=SENT / 失败退避重试 / 5 次后 FAILED
+                                   │
+                                   ▼
+              exchange: ecommerce.events（topic, durable）
+                                   │ routing_key = order.paid
+                                   ▼
+              queue: q.order.paid（durable, x-dead-letter→q.order.paid.dlq）
+                                   │
+                                   ▼
+         consumer（python -m app.consumers.order_paid）
+         去重 → handler → 写 processed_events → ack；异常 → nack → DLQ
+```
+
+本地跑通这条链路（三个终端）：
+
+```bash
+make mq          # 只起 RabbitMQ 容器（本机 MySQL/Redis 已在跑）
+make worker      # Celery worker：执行 relay / 定时扫描
+make beat        # Celery beat：每 5s 触发 relay
+make consumer    # 事件消费者（前台运行）
+```
+
+不想起状态机时，也可以手工触发一次：`make task-relay`。
 
 ## 已实现的机制
 
@@ -164,6 +203,9 @@ service 只 `flush()`，不自己 `commit()`（T07 的预占事务是例外，�
 | 投影重建 | `services/projection.py` | 写后校验 `version`，防 SET 覆盖并发 `INCRBY` |
 | 空值兜底 | `scripts/project.lua` | `EXISTS` 守卫，不把缺失 Key 写成负数 |
 | 幂等下单 | `services/order.py` + `Idempotency-Key` | DB 唯一键兜底，冲突返回原订单；重放 200、新建 201 |
+| 事务性 Outbox | `services/outbox.py` + `tasks/relay.py` | 事件与业务同事务；`SKIP LOCKED` + 租约认领，confirm 后才标 SENT |
+| 幂等消费 | `consumers/base.py` | `(consumer, event_id)` 去重；handler 失败 nack 进 DLQ，不在消费者里死循环 |
+| 失败退避 | `tasks/relay.py` | 1/2/4/8s 指数退避，5 次后 `FAILED` 等人工，而不是无限重试 |
 | 状态机 | `services/order.py` | 条件更新，`PAYING→CANCELLED` 被禁止 |
 | 缓存三件套 | `services/cache.py` | 空值缓存 / 互斥锁 / TTL 抖动，Redis 挂了直查 DB |
 | 提交后投影 | `database.register_after_commit` | 投影只在 `COMMIT` 成功后写，回滚不影响 Redis |
@@ -180,7 +222,7 @@ service 只 `flush()`，不自己 `commit()`（T07 的预占事务是例外，�
 
 ## Docker
 
-`docker-compose.yml` 编排 8 个容器：mysql / redis / rabbitmq / prometheus /
-grafana / app / celery-worker / celery-beat。
+`docker-compose.yml` 编排 9 个容器：mysql / redis / rabbitmq / prometheus /
+grafana / app / celery-worker / celery-beat / consumer。
 当前 Windows 环境下 Docker Desktop 的端口转发依赖 `wsl.exe`，被安全策略拦截，
 宿主机端口建不起来，所以开发走本机进程。容器内通信是正常的。

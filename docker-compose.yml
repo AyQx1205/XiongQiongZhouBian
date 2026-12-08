@@ -275,6 +275,29 @@ services:
     restart: unless-stopped
     logging: *logging
 
+  # ─── 事件消费者（M1：order.paid）──────────────────────────
+  # 和 app 共用镜像，只是个常驻进程：从 RabbitMQ 拉事件、写 processed_events。
+  # 不放进 celery-worker：消费是长连接推送模型，和「取任务-执行-退出」的
+  # worker 生命周期不同，混在一起会让 worker 重启时丢 unacked 消息。
+  consumer:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: ["python", "-m", "app.consumers.order_paid"]
+    environment: *app-env
+    init: true
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    # 收到 SIGTERM 后让在途消息处理完再退出，避免 unacked 消息被重投
+    stop_grace_period: 30s
+    restart: unless-stopped
+    logging: *logging
+
 volumes:
   mysql_data:
   redis_data:

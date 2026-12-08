@@ -13,11 +13,8 @@
 断言绝对值会在执行顺序变化时随机失败。
 """
 
-import pytest
-
 from app.config import settings
 from app.core import metrics as m
-from app.database import Base
 from app.services.inventory import init_stock
 from app.services.projection import stock_key
 from tests.integration.helpers import auth, body, create_order, pay_headers
@@ -236,21 +233,50 @@ async def test_cache_lookups_counted_and_split(api, catalog, require_redis):
     assert value("cache_lookups_total", state="hit") - hit_before == 1
 
 
-# ── outbox 采集的降级 ─────────────────────────────────────────────────────
+# ── outbox 采集 ───────────────────────────────────────────────────────────
 
 
-async def test_outbox_collection_skips_query_when_table_absent(monkeypatch):
-    """T13 之前没有 `outbox` 表，采集器必须是纯内存判断。
+async def test_outbox_pending_is_collected_by_status(factory, monkeypatch):
+    """表存在时按状态计数写进 Gauge；当前不存在的状态要归零。
 
-    用「把 SessionLocal 换成会爆炸的函数」来证明它压根没去连库：如果哪天
-    有人把它改成 try/except 包一次查询，这个用例会立刻失败——而线上表现
-    只是日志里每 5 秒一条 warning，很难被发现。
+    采集器读的是 `SessionLocal`（生产库），测试里换成测试库的 factory，
+    否则断言的是另一套数据。
     """
-    if "outbox" in Base.metadata.tables:
-        pytest.skip("T13 已建 outbox 表，本用例的前提不成立")
+    from datetime import datetime
 
-    def _explode():
-        raise AssertionError("outbox 表不存在时不应访问数据库")
+    from sqlalchemy import select, text
 
-    monkeypatch.setattr(m, "SessionLocal", _explode)
-    await m.refresh_outbox_pending()  # 不抛异常即通过
+    from app.core.events import Event, EventType
+    from app.models.outbox import Outbox, OutboxStatus
+    from app.services.outbox import enqueue
+
+    async with factory() as session:
+        for _ in range(2):
+            enqueue(
+                session,
+                Event.create(
+                    EventType.ORDER_PAID,
+                    aggregate_type="order",
+                    aggregate_id="A1",
+                    payload={"order_no": "A1"},
+                    occurred_at=datetime(2026, 12, 8, 10, 0, 0),
+                ),
+            )
+        await session.commit()
+
+    async with factory() as session:
+        rows = list((await session.scalars(select(Outbox).order_by(Outbox.id))).all())
+        rows[0].status = OutboxStatus.SENT
+        await session.commit()
+
+    monkeypatch.setattr(m, "SessionLocal", factory)
+    m._last_outbox_refresh = 0.0  # 绕过 5s 节流
+    await m.refresh_outbox_pending()
+
+    assert value("outbox_pending", status="PENDING") == 1
+    assert value("outbox_pending", status="SENT") == 1
+    assert value("outbox_pending", status="FAILED") == 0  # 未出现的状态归零
+
+    async with factory() as session:
+        await session.execute(text("DELETE FROM outbox"))
+        await session.commit()
