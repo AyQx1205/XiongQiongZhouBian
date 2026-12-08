@@ -1,14 +1,27 @@
 .PHONY: setup env db-init dev migrate migrate-down revision \
         test test-unit test-integration lint fmt check \
         worker beat consumer task-close-expired task-relay \
-        codes-import mq \
-        up down logs ps clean
+        codes-import demo chaos loadtest-prepare loadtest-flash loadtest-read \
+        mq up down logs ps clean
 
 # 优先用项目内虚拟环境的解释器：直接 `python` 在 Windows 上容易命中
 # 系统 Python（依赖没装），报错信息还很难懂。
 PY_WIN := ../.venv/Scripts/python.exe
 PY_NIX := ../.venv/bin/python
 PY := $(if $(wildcard backend/$(PY_WIN)),$(PY_WIN),$(PY_NIX))
+
+# 需要访问 Docker 命名管道的脚本用系统 Python：部分 IDE 自带的 Python
+# 运行在受限容器里，子进程打不开 npipe（见 docs/runbook.md §9）。
+PY_SYS ?= python
+
+# 演示 / 压测的默认目标
+BASE_URL ?= http://127.0.0.1:8000
+LOAD_BASE ?= http://127.0.0.1:8010
+STOCK ?= 100
+USERS ?= 200
+CONCURRENCY ?= 200
+DURATION ?= 10
+SCENARIO ?= rabbit-down
 
 # ─── 本机开发（默认路径）─────────────────────────────────
 
@@ -97,6 +110,32 @@ consumer:
 codes-import:
 	cd backend && $(PY) -m scripts.import_codes --sku $(SKU) --file $(FILE) \
 		$(if $(NAME),--name "$(NAME)")
+
+# ─── 演示 / 压测 / 演练（M6）─────────────────────────────
+
+# 五分钟业务演示（需要服务已在 BASE_URL 运行）
+demo:
+	cd backend && $(PY) -m scripts.demo --base-url $(BASE_URL)
+
+# 故障演练：make chaos SCENARIO=rabbit-down|redis-down|restore
+chaos:
+	cd backend && $(PY_SYS) -m scripts.chaos --scenario $(SCENARIO) \
+		--base-url $(LOAD_BASE)
+
+# 压测三步：造数据 → 抢购 → 读多混合（都用独立库，别指向开发库）
+loadtest-prepare:
+	cd backend && $(PY) -m loadtest.prepare --base-url $(LOAD_BASE) \
+		--stock $(STOCK) --users $(USERS) --out loadtest/data.json
+
+loadtest-flash:
+	cd backend && $(PY) -m loadtest.flash_sale --requests $(USERS) \
+		--concurrency $(CONCURRENCY) --config loadtest/data.json \
+		--report loadtest/flash_sale.json
+
+loadtest-read:
+	cd backend && $(PY) -m loadtest.mixed_read --duration $(DURATION) \
+		--concurrency $(CONCURRENCY) --config loadtest/data.json \
+		--report loadtest/mixed_read.json
 
 # ─── Docker（可选：端口转发正常时再用）────────────────────
 
