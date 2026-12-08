@@ -28,7 +28,6 @@ from app.schemas.product import (
     SkuResponse,
 )
 from app.schemas.user import (
-    LoginRequest,
     MessageResponse,
     TokenResponse,
     UserRegister,
@@ -44,7 +43,6 @@ __all__ = [
     "BoxVariantOdds",
     "CodeRedeemRequest",
     "CodeRedeemResponse",
-    "LoginRequest",
     "MessageResponse",
     "OrderCreate",
     "OrderItemCreate",

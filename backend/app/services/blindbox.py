@@ -331,13 +331,3 @@ async def reveal_for_order(
         for draw in draws
         if draw.variant_id in variants
     ]
-
-
-def variant_quantities(variants: list[BoxVariant]) -> dict[str, int]:
-    """测试/运维用：按稀有度汇总剩余量。"""
-    result: dict[str, int] = {}
-    for variant in variants:
-        result[variant.rarity.value] = (
-            result.get(variant.rarity.value, 0) + variant.available
-        )
-    return result

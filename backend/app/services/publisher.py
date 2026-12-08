@@ -22,6 +22,7 @@ import aio_pika
 from aio_pika import DeliveryMode, ExchangeType, Message
 from aio_pika.abc import AbstractChannel, AbstractConnection, AbstractExchange
 
+from app.core.events import Event
 from app.models.outbox import Outbox
 
 logger = logging.getLogger(__name__)
@@ -50,31 +51,32 @@ class EventPublisher:
         if self._exchange is None:
             raise RuntimeError("EventPublisher.connect() must be called first")
 
-        body = {
-            "event_id": event.event_id,
-            "type": event.event_type,
-            "version": event.event_version,
+        # 用同一个信封定义构造 body：否则「事件长什么样」会有两份实现，
+        # 改了一处忘了另一处，消费者就要开始兼容两种形状。
+        envelope = Event(
+            event_id=event.event_id,
+            event_type=event.event_type,
+            event_version=event.event_version,
             # 入队时刻即事件发生时：enqueue 与业务写在同一事务里，
             # 业务时间戳（如 paid_at）在 payload 里另存。
-            "occurred_at": event.created_at.isoformat(),
-            "aggregate": {
-                "type": event.aggregate_type,
-                "id": event.aggregate_id,
-            },
-            "payload": event.payload,
-        }
-        message = Message(
-            body=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-            content_type="application/json",
-            message_id=event.event_id,
-            type=event.event_type,
-            delivery_mode=DeliveryMode.PERSISTENT,
+            occurred_at=event.created_at,
+            aggregate_type=event.aggregate_type,
+            aggregate_id=event.aggregate_id,
+            payload=event.payload,
             headers=event.headers or {},
+        )
+        message = Message(
+            body=json.dumps(envelope.to_body(), ensure_ascii=False).encode("utf-8"),
+            content_type="application/json",
+            message_id=envelope.event_id,
+            type=envelope.event_type,
+            delivery_mode=DeliveryMode.PERSISTENT,
+            headers=envelope.headers,
         )
         # 路由键 = 事件类型，消费者按类型绑定队列
         await self._exchange.publish(
             message,
-            routing_key=event.event_type,
+            routing_key=envelope.routing_key,
             mandatory=False,
         )
         logger.info(

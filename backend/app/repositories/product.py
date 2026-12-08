@@ -39,13 +39,6 @@ class ProductRepository:
     async def get_by_id(self, product_id: uuid.UUID) -> Product | None:
         return await self.session.get(Product, product_id)
 
-    async def get_by_id_for_update(self, product_id: uuid.UUID) -> Product | None:
-        """行锁版本，T07 下单时用：确认商品仍在售的同一瞬间不能被下架。"""
-        result = await self.session.execute(
-            select(Product).where(Product.id == product_id).with_for_update()
-        )
-        return result.scalar_one_or_none()
-
     def _filtered(
         self, stmt: Select, category: str | None, status: ProductStatus | None
     ) -> Select:
@@ -81,13 +74,3 @@ class ProductRepository:
             setattr(product, field, value)
         await self.session.flush()
         return product
-
-    async def count_skus(self, product_id: uuid.UUID) -> int:
-        return int(
-            await self.session.scalar(
-                select(func.count())
-                .select_from(Sku)
-                .where(Sku.product_id == product_id)
-            )
-            or 0
-        )

@@ -2,8 +2,9 @@
 
 三条硬规则：
 
-1. **下架商品不可下单**。`ensure_on_sale()` 是唯一下架判定入口，T07 的
-   `reserve()` 必须调用它——否则「下架」只是个展示属性。
+1. **下架商品不可下单**。下单时由 `OrderService._price_items()` 在价格快照
+   的同一次查询里校验 `Product.status`——价格与在售状态必须来自同一行，
+   分开查会留下「查询时在售、写入时已下架」的窗口。
 2. **业务异常用 `AppError` 子类**，不在 service 里抛 HTTPException。
    service 是领域层，不该知道 HTTP 状态码的语义（虽然映射关系相同）。
 3. **缓存是可选依赖**。`cache=None` 时退化为直查 DB，测试与降级场景都用
@@ -13,7 +14,7 @@
 import uuid
 from functools import partial
 
-from app.core.exceptions import BadRequestError, NotFoundError
+from app.core.exceptions import NotFoundError
 from app.core.metrics import observe_cache
 from app.database import register_after_commit
 from app.models.product import Product, ProductStatus, Sku
@@ -157,16 +158,3 @@ class ProductService:
         """
         await self.repo.session.refresh(product)
         await self.repo.session.refresh(product, attribute_names=["skus"])
-
-    @staticmethod
-    def ensure_on_sale(product: Product) -> None:
-        """下单前的守卫（T07 调用）。
-
-        用 `AppError` 而不是直接 404：区分「商品不存在」和「商品已下架」
-        对排查很重要——前者是脏数据，后者是运营动作。
-        """
-        if product.status is not ProductStatus.ON_SALE:
-            raise BadRequestError(
-                f"Product {product.id} is not on sale",
-                code="PRODUCT_NOT_ON_SALE",
-            )
