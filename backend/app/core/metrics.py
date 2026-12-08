@@ -140,6 +140,14 @@ CONSUMER_EVENTS_TOTAL = Counter(
     ["queue", "result"],
 )
 
+# 兑换码流转：issued / redeemed。
+# issued 涨而 redeemed 不涨，说明用户拿到码但没核销（或核销入口有问题）。
+VIRTUAL_CODES_TOTAL = Counter(
+    "virtual_codes_total",
+    "虚拟道具兑换码流转数量",
+    ["action"],
+)
+
 OUTBOX_COLLECT_ERRORS_TOTAL = Counter(
     "outbox_collect_errors_total",
     "outbox 积压采集失败次数",
@@ -294,6 +302,11 @@ def observe_outbox_published(result: str) -> None:
 def observe_consumer_event(queue: str, result: str) -> None:
     """`result`: ok / duplicate / failed / invalid。"""
     CONSUMER_EVENTS_TOTAL.labels(queue, result).inc()
+
+
+def observe_virtual_code(action: str, count: int = 1) -> None:
+    """`action`: issued / redeemed。"""
+    VIRTUAL_CODES_TOTAL.labels(action).inc(count)
 
 
 def sample(name: str, **labels: Any) -> float | None:

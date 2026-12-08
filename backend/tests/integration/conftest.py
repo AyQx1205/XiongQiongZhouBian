@@ -32,6 +32,9 @@ from app.services.projection import StockProjection
 CLEANUP_TABLES = (
     "processed_events",
     "outbox",
+    "virtual_deliveries",
+    "virtual_codes",
+    "virtual_code_pools",
     "idempotency_keys",
     "order_items",
     "orders",
