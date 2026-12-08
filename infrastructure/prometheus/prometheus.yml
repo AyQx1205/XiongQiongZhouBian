@@ -12,6 +12,10 @@ global:
   # 规则求值（告警/记录规则）可以比抓取慢：它算的是趋势，不需要跟采样同频
   evaluation_interval: 15s
 
+# 告警规则与处置办法见 infrastructure/prometheus/rules.yml + docs/runbook.md
+rule_files:
+  - rules.yml
+
 scrape_configs:
   - job_name: ecommerce-app
     metrics_path: /metrics
