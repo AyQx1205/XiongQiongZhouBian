@@ -1,6 +1,7 @@
 .PHONY: setup env db-init dev migrate migrate-down revision \
         test test-unit test-integration lint fmt check \
-        worker beat consumer task-close-expired task-relay mq \
+        worker beat consumer task-close-expired task-relay \
+        codes-import mq \
         up down logs ps clean
 
 # 优先用项目内虚拟环境的解释器：直接 `python` 在 Windows 上容易命中
@@ -91,6 +92,11 @@ print(asyncio.run(relay_outbox()))"
 # 事件消费者（常驻进程，前台运行；Ctrl+C 结束）
 consumer:
 	cd backend && $(PY) -m app.consumers.order_paid
+
+# 导入虚拟道具码池：make codes-import SKU=<uuid> FILE=codes.txt [NAME=名称]
+codes-import:
+	cd backend && $(PY) -m scripts.import_codes --sku $(SKU) --file $(FILE) \
+		$(if $(NAME),--name "$(NAME)")
 
 # ─── Docker（可选：端口转发正常时再用）────────────────────
 

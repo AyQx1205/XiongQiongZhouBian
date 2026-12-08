@@ -145,10 +145,11 @@ service 只 `flush()`，不自己 `commit()`（T07 的预占事务是例外，�
 | P2 库存与预占 | T07 交易模型、T08 Redis 闸门、T09 并发验证 | ✅ |
 | P3 订单与异步 | T10 订单接口、T11 支付桩、T12 取消与超时关单 | ✅ |
 | P3 订单与异步 | T13 Outbox + MQ 事件（v5 M1） | ✅ |
+| P3 订单与异步 | v5 M3 虚拟道具（码池 / 发码 / 核销） | ✅ |
 | P4 监控与压测 | T14 监控与健康检查 | ✅ |
 | P4 监控与压测 | T15 压测、T16 文档与 CI | 🟡 CI 已完成（v5 M0） |
 
-测试：**213 passing**（41 单元 + 172 集成）。核心验收 **200 并发抢 100 件，成交 100、超卖 0**。
+测试：**235 passing**（42 单元 + 193 集成）。核心验收 **200 并发抢 100 件，成交 100、超卖 0**。
 
 质量门禁（`.github/workflows/ci.yml`，本地等价命令 `make check`）：
 `ruff check` → `ruff format --check` → `alembic upgrade head && alembic check`
@@ -193,6 +194,31 @@ make consumer    # 事件消费者（前台运行）
 
 不想起状态机时，也可以手工触发一次：`make task-relay`。
 
+## 虚拟道具（M3）
+
+虚拟道具的库存不是数量而是**序列号**：码池导入时只存 `sha256(pepper:code)`，
+发码时按 `UNUSED` 顺序取 N 个并原子改成 `ISSUED`，核销时 `ISSUED → REDEEMED`。
+「不超发」由 `code_hash` 唯一约束保证，「不重发」由 `virtual_deliveries` 主键
+保证，「不双花」由锁定读保证——三者都不依赖业务代码里的 if。
+
+```bash
+# 1. 给某个 SKU 导入码池（一行一个码）
+make codes-import SKU=<sku-uuid> FILE=./codes.txt NAME="限定皮肤"
+
+# 2. 正常下单支付后，order.paid 消费者自动发码
+# 3. 用户核销
+curl -X POST localhost:8000/api/v1/codes/redeem \
+  -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"code":"XXXX-XXXX"}'
+```
+
+| 接口 | 说明 |
+|---|---|
+| `POST /api/v1/codes/redeem` | 一次性核销；码不存在/不是你的 → 404，已使用/未发放 → 409，超频 → 429 |
+
+实现位置：`services/virtual.py`（发码/核销/导入）、`consumers/order_paid.py`
+（支付事件消费者）、`scripts/import_codes.py`（CLI）。
+
 ## 已实现的机制
 
 | 机制 | 位置 | 一句话说明 |
@@ -206,6 +232,10 @@ make consumer    # 事件消费者（前台运行）
 | 事务性 Outbox | `services/outbox.py` + `tasks/relay.py` | 事件与业务同事务；`SKIP LOCKED` + 租约认领，confirm 后才标 SENT |
 | 幂等消费 | `consumers/base.py` | `(consumer, event_id)` 去重；handler 失败 nack 进 DLQ，不在消费者里死循环 |
 | 失败退避 | `tasks/relay.py` | 1/2/4/8s 指数退避，5 次后 `FAILED` 等人工，而不是无限重试 |
+| 序列号池 | `services/virtual.py` | 虚拟道具不超发由 `code_hash` 唯一约束保证，不靠计数器 |
+| 发码幂等 | `virtual_deliveries` | `(order_no, sku_id)` 主键，重投/重试只发一批 |
+| 一次性核销 | `services/virtual.py` | `FOR UPDATE` 锁定读 + `ISSUED→REDEEMED`，并发第二个请求 409 |
+| 核销限流 | `core/ratelimit.py` | Redis 固定窗口 10 次/分钟；Redis 挂时 fail-open |
 | 状态机 | `services/order.py` | 条件更新，`PAYING→CANCELLED` 被禁止 |
 | 缓存三件套 | `services/cache.py` | 空值缓存 / 互斥锁 / TTL 抖动，Redis 挂了直查 DB |
 | 提交后投影 | `database.register_after_commit` | 投影只在 `COMMIT` 成功后写，回滚不影响 Redis |

@@ -429,3 +429,39 @@ processed_events(event_id CHAR(36) PK, consumer VARCHAR(64), processed_at DATETI
   第二套调度机制。
 - relay 与消费者目前都在 compose 里单实例运行；多实例的公平性与顺序性
   不在本期范围（事件本身不要求全局顺序）。
+
+### M3 — 虚拟道具（✅ 2026-12-08）
+
+| 提交 | 内容 |
+|---|---|
+| `c7a0659` | `virtual_code_pools` / `virtual_codes` / `virtual_deliveries` + 迁移 0006 |
+| `27bb9fe` | 码池导入、发码消费者、核销服务、`virtual_codes_total` 指标 |
+| `96d82e5` | `POST /codes/redeem` + Redis 固定窗口限流（fail-open） |
+| `e048038` | 支付 → 发码的端到端验收 |
+
+**实现要点**
+
+- 序列号池替代计数器：`code_hash` 唯一约束保证不超发，`virtual_deliveries`
+  主键保证不重发，`FOR UPDATE` 保证不双花。
+- 发码消费者由 M1 的日志消费者替换而来，**队列名与路由键未变**，生产者无感。
+- 码只存 `sha256(pepper:code)`，pepper 独立于 `SECRET_KEY`。
+- 核销一次生效：并发第二个请求在行锁上等待，醒来看到 `REDEEMED` → 409。
+- 限流按用户 10 次/分钟；Redis 不可用时 fail-open（加固手段不变成单点故障）。
+
+**验收结果**
+
+- `pytest -q`：**235 passed**（42 单元 + 193 集成），0 skipped。
+- 端到端：真实 RabbitMQ 上支付虚拟商品 → 自动发 2 个码 → 余码不变 →
+  发放记录 qty=2。
+- 核销：成功 / 重复 409 / 越权 404 / 未知 404 / 未登录 401 / 超频 429。
+- 迁移：`upgrade head → check → downgrade base` 通过（0006 纳入一致性测试）。
+
+**遗留**
+
+- 补码后的「人工重放 DLQ」还没有脚本；M6 的 runbook 里补一条操作说明。
+- 码池按 SKU 管理，暂不支持按批次/渠道分段导入（对当前规模无必要）。
+
+### 下一步
+
+**M4 限购**（2.5 人日）：`products.max_per_user` + `user_purchase_stats`
+条件更新、Redis 前置计数、地址维度风控；完成后进入 M5 盲盒、M6 压测交付。
