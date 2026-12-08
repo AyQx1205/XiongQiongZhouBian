@@ -13,7 +13,17 @@ from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import Enum as SAEnum
-from sqlalchemy import ForeignKey, Index, Integer, Numeric, String, Text, Uuid, func
+from sqlalchemy import (
+    ForeignKey,
+    Index,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    Uuid,
+    func,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -22,6 +32,17 @@ from app.database import Base
 class ProductStatus(str, enum.Enum):
     ON_SALE = "ON_SALE"
     OFF_SALE = "OFF_SALE"
+
+
+class ProductKind(str, enum.Enum):
+    """商品形态：手办（实物）/ 盲盒 / 虚拟道具。
+
+    决定履约路径：实物走发货，盲盒下单时抽款、支付后揭示，虚拟道具走发码。
+    """
+
+    FIGURE = "FIGURE"
+    BLIND_BOX = "BLIND_BOX"
+    VIRTUAL = "VIRTUAL"
 
 
 class Product(Base):
@@ -46,6 +67,21 @@ class Product(Base):
     # 每人限购件数（按商品聚合所有 SKU）。NULL = 不限购。
     # 放在商品而不是 SKU 上：限量手办的「每人 2 件」通常跨款式计算。
     max_per_user: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    kind: Mapped[ProductKind] = mapped_column(
+        SAEnum(
+            ProductKind,
+            name="product_kind",
+            values_callable=lambda members: [member.value for member in members],
+        ),
+        nullable=False,
+        default=ProductKind.FIGURE,
+        server_default=ProductKind.FIGURE.value,
+    )
+    # 概率版本：改款式/权重时 +1，抽盒记录带上它才能复盘
+    odds_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default=text("1")
+    )
 
     created_at: Mapped[datetime] = mapped_column(
         server_default=func.now(), nullable=False

@@ -58,6 +58,10 @@ class Settings(BaseSettings):
     risk_address_user_limit: int = 3
     risk_address_window_days: int = 30
 
+    # 盲盒抽盒种子（M5）。抽盒结果 = HMAC(secret, order_no:sku:seq)，
+    # 保证服务端可复算、客户端不可预测。种子本身落库，轮换密钥不影响复盘。
+    draw_seed_secret: str = "dev-draw-seed"
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
