@@ -37,7 +37,7 @@ backend/loadtest/*.json
 .DS_Store
 Thumbs.db
 
-# 备份文件（例如 PLAN.md.v4.bak；保留在本地但不进版本库）
+# 备份文件（本地保留，不进版本库）
 *.bak
 *.orig
 

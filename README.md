@@ -7,7 +7,7 @@
 
 > 项目最初是 6 个微服务的骨架，后因跨服务一致性成本远高于收益，改为**单体**。
 > 所有服务边界收敛到 `backend/app` 内的模块边界，用代码约定而非网络调用隔离。
-> 旧实现归档在 `legacy/user-service/`，仅作参考。
+> 微服务的旧实现已从工作区移除，需要时可以从 git 历史（`fef6ebb` 之前）找回。
 
 ## 快速开始（本机）
 
@@ -105,7 +105,7 @@ UI 上的修改不会写回文件（`allowUiUpdates: false`）——面板的唯
 backend/
 ├── app/
 │   ├── core/              # 异常、结构化日志、健康检查、Prometheus 指标
-│   ├── models/            # ORM：user / product / inventory / order
+│   ├── models/            # ORM：用户 / 商品 / 库存 / 订单 / outbox / 虚拟道具 / 限购 / 盲盒
 │   ├── schemas/           # Pydantic 请求响应
 │   ├── repositories/      # 数据访问，只拼 SQL 不含业务判断
 │   ├── services/          # 业务逻辑 + 事务边界
@@ -113,11 +113,10 @@ backend/
 │   ├── consumers/         # AMQP 消费者（order.paid）
 │   ├── routers/           # HTTP 层
 │   └── main.py
-├── alembic/versions/      # 0001 users → 0002 products → 0003 索引 → 0004 交易表
-├── scripts/               # init_db / seed_products / seed_orders
+├── alembic/versions/      # 0001 users → 0008 盲盒（用户/商品/交易/outbox/虚拟道具/限购）
+├── scripts/               # init_db / seed_* / import_codes / replay_draws
 └── tests/{unit,integration}
 docs/perf.md               # 十万级数据下的索引与耗时证据
-legacy/user-service/       # 微服务时代的实现，已搬迁
 infrastructure/            # mysql 初始化 SQL、prometheus 抓取配置、grafana 面板
 ```
 
