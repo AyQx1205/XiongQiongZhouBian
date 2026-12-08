@@ -28,7 +28,8 @@ from app.database import register_after_commit
 from app.models.infra import IdempotencyKey
 from app.models.inventory import Inventory
 from app.models.order import Order, OrderItem, OrderState
-from app.models.product import Product, ProductStatus, Sku
+from app.models.product import Product, ProductKind, ProductStatus, Sku
+from app.services.blindbox import BlindBoxSoldOut, draw_for_order, release_draws
 from app.services.clock import db_now
 from app.services.inventory import StockResult, release_stock, reserve_stock
 from app.services.limit import (
@@ -96,6 +97,8 @@ class PricedItem:
     price: Decimal
     product_id: uuid.UUID
     max_per_user: int | None
+    kind: ProductKind
+    odds_version: int
 
 
 def generate_order_no(now: datetime | None = None) -> str:
@@ -406,6 +409,23 @@ class OrderService:
                 )
                 raise InsufficientStock(item.sku_id, available or 0)
 
+        # 5.5 盲盒抽款：与扣库存同一事务。所有款式售罄 → 视为库存不足，
+        #     整单回滚，走 REJECTED 留痕（用户看到的原因仍是「抢不到」）。
+        for item in priced:
+            if item.kind is not ProductKind.BLIND_BOX:
+                continue
+            try:
+                await draw_for_order(
+                    self.session,
+                    order_no=order_no,
+                    product_id=item.product_id,
+                    sku_id=item.sku_id,
+                    qty=item.qty,
+                )
+            except BlindBoxSoldOut:
+                observe_stock_op("reserve", "insufficient")
+                raise InsufficientStock(item.sku_id, 0) from None
+
         # 6. CREATED → RESERVED
         if not await self.transition(order_no, OrderState.CREATED, OrderState.RESERVED):
             raise ConflictError("订单状态已变更", code="ORDER_STATE_CONFLICT")
@@ -464,6 +484,8 @@ class OrderService:
                     Product.status,
                     Sku.product_id,
                     Product.max_per_user,
+                    Product.kind,
+                    Product.odds_version,
                 )
                 .join(Product, Sku.product_id == Product.id)
                 .where(Sku.id.in_(sku_ids))
@@ -476,7 +498,7 @@ class OrderService:
             row = info.get(sku_id)
             if row is None:
                 raise NotFoundError(f"SKU {sku_id} 不存在", code="SKU_NOT_FOUND")
-            _, price, status, product_id, max_per_user = row
+            _, price, status, product_id, max_per_user, kind, odds_version = row
             if status is not ProductStatus.ON_SALE:
                 # 下架的商品不可下单（T04 验收②）
                 raise BadRequestError(
@@ -489,6 +511,8 @@ class OrderService:
                     price=price,
                     product_id=product_id,
                     max_per_user=max_per_user,
+                    kind=kind,
+                    odds_version=odds_version,
                 )
             )
         return priced
@@ -687,6 +711,9 @@ async def release_order(
             observe_stock_op("release", result.value)
             raise InvalidTransition(f"订单 {order.order_no} 归还库存失败：{result}")
     service._schedule_projection([(item.sku_id, item.qty) for item in items])
+
+    # 盲盒：把抽到的款式库存还回去（记录保留，标记 released_at）
+    await release_draws(session, order.order_no)
 
     # 归还限购额度：取消/超时后用户应该能重新买，否则「点错一次少买一件」
     # 会变成客服工单。按商品聚合，和占用时的粒度保持一致。

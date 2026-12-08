@@ -10,9 +10,11 @@ from typing import Annotated
 
 from fastapi import APIRouter, Query, status
 
-from app.dependencies import ProductServiceDep
+from app.dependencies import DBSession, ProductServiceDep
 from app.models.product import ProductStatus
 from app.schemas import (
+    BoxOddsResponse,
+    BoxVariantOdds,
     PageMeta,
     ProductCreate,
     ProductDetail,
@@ -22,6 +24,7 @@ from app.schemas import (
     SkuResponse,
 )
 from app.schemas.product import Page
+from app.services.blindbox import odds_for_product
 
 router = APIRouter(prefix="/products", tags=["Products"])
 
@@ -57,6 +60,21 @@ async def get_product(
 ) -> ProductDetail:
     # 走缓存三件套（§6.2）；Redis 不可用时 service 内部自动降级直查 DB
     return await service.get_detail(product_id)
+
+
+@router.get("/{product_id}/odds", response_model=BoxOddsResponse)
+async def get_box_odds(product_id: uuid.UUID, session: DBSession) -> BoxOddsResponse:
+    """盲盒概率公示。
+
+    概率按**权重占比**计算，不因为某款售罄而动态变化——售罄后的重抽规则
+    写在响应之外（见 README），公示表本身必须稳定，否则用户无法核对。
+    """
+    product, variants = await odds_for_product(session, product_id)
+    return BoxOddsResponse(
+        product_id=product.id,
+        odds_version=product.odds_version,
+        variants=[BoxVariantOdds(**row) for row in variants],
+    )
 
 
 @router.patch("/{product_id}", response_model=ProductDetail)

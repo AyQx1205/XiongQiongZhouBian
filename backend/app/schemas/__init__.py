@@ -4,6 +4,12 @@
 不必关心文件布局的变化。
 """
 
+from app.schemas.blindbox import (
+    BoxDrawItem,
+    BoxOddsResponse,
+    BoxRevealResponse,
+    BoxVariantOdds,
+)
 from app.schemas.order import (
     OrderCreate,
     OrderItemCreate,
@@ -32,6 +38,10 @@ from app.schemas.user import (
 from app.schemas.virtual import CodeRedeemRequest, CodeRedeemResponse
 
 __all__ = [
+    "BoxDrawItem",
+    "BoxOddsResponse",
+    "BoxRevealResponse",
+    "BoxVariantOdds",
     "CodeRedeemRequest",
     "CodeRedeemResponse",
     "LoginRequest",

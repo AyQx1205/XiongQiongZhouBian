@@ -31,12 +31,15 @@ from app.dependencies import (
 )
 from app.models.order import OrderState
 from app.schemas import (
+    BoxDrawItem,
+    BoxRevealResponse,
     OrderCreate,
     OrderResponse,
     OrderSummary,
     Page,
     PageMeta,
 )
+from app.services.blindbox import reveal_for_order
 from app.services.order import InsufficientStock, ReserveOutcome
 from app.services.payment import SettlementFailed
 from app.services.projection import GateDecision
@@ -267,6 +270,28 @@ async def list_orders(
     return Page[OrderSummary](
         items=[OrderSummary.model_validate(order) for order in orders],
         meta=PageMeta(total=total, page=page, size=size),
+    )
+
+
+@router.get("/{order_no}/box", response_model=BoxRevealResponse)
+async def reveal_box(
+    order_no: Annotated[str, Path(min_length=1, max_length=32)],
+    current_user: CurrentUser,
+    service: OrderServiceDep,
+    session: DBSession,
+) -> BoxRevealResponse:
+    """开盒：支付后才返回抽到的款式。
+
+    未支付时 `revealed=false`、`draws` 为空——抽盒结果在预占时已经落库，
+    但对未付款用户不可见，避免「抽到隐藏款不付款」占住稀缺款。
+    """
+    order = await service.get_for_user(order_no, current_user.id)
+    revealed, draws = await reveal_for_order(session, order)
+    return BoxRevealResponse(
+        revealed=revealed,
+        order_no=order_no,
+        draws=[BoxDrawItem(**draw) for draw in draws],
+        message=None if revealed else "支付后开盒",
     )
 
 
