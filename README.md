@@ -95,12 +95,12 @@ flowchart LR
         Services --> Repos["repository 层"]
     end
 
-    Repos --> MySQL[("MySQL 8")]
-    Services --> Redis[("Redis")]
+    Repos --> MySQL[(MySQL 8)]
+    Services --> Redis[(Redis)]
     Services -->|事务内写 outbox| MySQL
 
     Relay["Celery relay"] -->|SKIP LOCKED 认领| MySQL
-    Relay -->|publish + confirm| MQ[("RabbitMQ")]
+    Relay -->|publish + confirm| MQ[(RabbitMQ)]
     MQ --> Consumer["消费者 order.paid"]
     Consumer --> MySQL
 
