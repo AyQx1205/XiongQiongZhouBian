@@ -19,7 +19,7 @@ from app.config import settings
 celery_app = Celery(
     "ecommerce",
     broker=settings.celery_broker_url,
-    include=["app.tasks.close_expired"],
+    include=["app.tasks.close_expired", "app.tasks.relay"],
 )
 
 celery_app.conf.update(
@@ -52,6 +52,12 @@ celery_app.conf.update(
         "pay-timeout-orders": {
             "task": "app.tasks.close_expired.pay_timeout_task",
             "schedule": 10.0,
+        },
+        # 事件投递延迟目标 < 5s：业务侧已经 commit，用户不等待它，
+        # 但发码/通知的时延不能比支付回包慢太多。
+        "relay-outbox": {
+            "task": "app.tasks.relay.relay_outbox_task",
+            "schedule": 5.0,
         },
     },
 )
