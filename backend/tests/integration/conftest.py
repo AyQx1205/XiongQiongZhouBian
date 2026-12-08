@@ -22,7 +22,7 @@ from app.database import run_after_commit
 from app.dependencies import get_db
 from app.main import app
 from app.models.product import Product, ProductStatus, Sku
-from app.models.user import User
+from app.models.user import User, UserRole
 from app.services import payment as payment_module
 from app.services.auth import create_access_token, hash_password
 from app.services.inventory import init_stock
@@ -142,6 +142,33 @@ async def buyers(factory):
                 text("DELETE FROM users WHERE id = :uid"),
                 {"uid": user_id.hex},
             )
+        await session.commit()
+
+
+@pytest_asyncio.fixture
+async def admin(factory):
+    """管理员用户，返回 `(id, token)`。"""
+    async with factory() as session:
+        user = User(
+            email=f"admin-{uuid.uuid4().hex[:8]}@example.com",
+            hashed_password=hash_password("AdminPass1"),
+            first_name="Admin",
+            last_name="User",
+            is_active=True,
+            role=UserRole.ADMIN,
+        )
+        session.add(user)
+        await session.flush()
+        admin_id = user.id
+        token = create_access_token(str(user.id))
+        await session.commit()
+
+    yield admin_id, token
+
+    async with factory() as session:
+        await session.execute(
+            text("DELETE FROM users WHERE id = :uid"), {"uid": admin_id.hex}
+        )
         await session.commit()
 
 

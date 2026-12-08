@@ -2,7 +2,7 @@
         test test-unit test-integration lint fmt check \
         worker beat consumer task-close-expired task-relay \
         codes-import demo chaos loadtest-prepare loadtest-flash loadtest-read \
-        mq up down logs ps clean
+        grant-admin mq up down logs ps clean
 
 # 优先用项目内虚拟环境的解释器：直接 `python` 在 Windows 上容易命中
 # 系统 Python（依赖没装），报错信息还很难懂。
@@ -110,6 +110,11 @@ consumer:
 codes-import:
 	cd backend && $(PY) -m scripts.import_codes --sku $(SKU) --file $(FILE) \
 		$(if $(NAME),--name "$(NAME)")
+
+# 授予管理员：make grant-admin EMAIL=admin@example.com（REVOKE=1 撤销）
+grant-admin:
+	cd backend && $(PY) -m scripts.grant_admin --email $(EMAIL) \
+		$(if $(REVOKE),--revoke)
 
 # ─── 演示 / 压测 / 演练（M6）─────────────────────────────
 

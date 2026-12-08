@@ -1,5 +1,7 @@
 # 高并发交易系统（模块化单体）
 
+[![CI](https://github.com/AyQx1205/XiongQiongZhouBian/actions/workflows/ci.yml/badge.svg)](https://github.com/AyQx1205/XiongQiongZhouBian/actions/workflows/ci.yml)
+
 一个**限量发售**场景的电商后端：100 件库存、上千人同时抢，保证不超卖、
 不少卖，并且能说清楚每一步为什么这么写。
 
@@ -149,11 +151,14 @@ service 只 `flush()`，不自己 `commit()`（T07 的预占事务是例外，�
 | P3 订单与异步 | v5 M3 虚拟道具（码池 / 发码 / 核销） | ✅ |
 | P3 订单与异步 | v5 M4 限购与地址风控 | ✅ |
 | P3 订单与异步 | v5 M5 盲盒抽盒 | ✅ |
+| P3 订单与异步 | v5 M2 最小 RBAC（管理动作 + 用户详情） | ✅ |
 | P4 监控与压测 | v5 M6 压测 / 告警 / 演练 / 演示 | ✅ |
 | P4 监控与压测 | T14 监控与健康检查 | ✅ |
 | P4 监控与压测 | T15 压测、T16 文档与 CI | ✅ CI 在 M0，压测/文档在 M6 |
 
-测试：**256 passing**（42 单元 + 214 集成）。核心验收 **200 并发抢 100 件，成交 100、超卖 0**。
+测试：**258 passed / 4 skipped**（42 单元 + 220 集成）。本地没起 RabbitMQ 时，
+broker 相关用例会自动 skip；CI 里有 service 容器，会实跑。
+核心验收 **200 并发抢 100 件，成交 100、超卖 0**。
 
 质量门禁（`.github/workflows/ci.yml`，本地等价命令 `make check`）：
 `ruff check` → `ruff format --check` → `alembic upgrade head && alembic check`
@@ -246,6 +251,26 @@ curl -X POST localhost:8000/api/v1/codes/redeem \
 先累加再回读，只有一个能读到 `qty <= limit`，另一个整单回滚。和库存扣减
 是同一个模式。
 
+## 权限（M2）
+
+最小 RBAC：`users.role` 只有 `USER` / `ADMIN` 两档，管理员由运维命令授予
+（没有自助升级入口）。
+
+```bash
+cd backend
+python -m scripts.grant_admin --email admin@example.com           # 授予
+python -m scripts.grant_admin --email admin@example.com --revoke  # 撤销
+```
+
+| 接口 | 权限 |
+|---|---|
+| `POST /products`、`PATCH /products/{id}`、`POST /products/{id}/skus` | 仅 `ADMIN` |
+| `GET /users/{id}` | 本人或 `ADMIN`；他人返回 404（不泄露 id 是否存在） |
+| 下单 / 支付 / 开盒 / 核销 | 登录用户 |
+
+角色**每请求从数据库读取**，而不是塞进 JWT：token 签发后角色被降级时，
+旧 token 不应该继续拥有管理权限。
+
 ## 盲盒（M5）
 
 ```bash
@@ -319,6 +344,7 @@ Redis 停止时商品接口仍从 DB 返回 200；恢复后自动回绿。
 | 每人限购 | `services/limit.py` | 先占用再回读校验，超限整单回滚；取消/超时归还额度 |
 | 同地址风控 | `services/limit.py` | 地址只存哈希；同地址 + 同商品 30 天内 ≥3 个账号 → 拒绝 |
 | 限购缓存 | `PurchaseLimitGate` | Redis 只做前置拒绝，数据库是最终裁决；提交后才回写 |
+| 最小 RBAC | `dependencies.require_admin` | 商品/SKU 写接口仅管理员；用户详情本人或管理员，他人 404 |
 | 确定性抽盒 | `services/blindbox.py` | `HMAC(secret, order_no:sku:seq)`，同单同结果，客户端不可预测 |
 | 概率审计 | `box_draws` | 落 seed / 权重快照 / fallback_attempts，`replay_draws` 可复算 |
 | 两层库存 | `box_variants` + `inventory` | 盒子数与款式数同事务增减，取消时一起归还 |

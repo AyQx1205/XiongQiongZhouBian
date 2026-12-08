@@ -19,8 +19,9 @@ from jose import JWTError, jwt
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app.core.exceptions import ForbiddenError
 from app.database import SessionLocal, get_db
-from app.models import User
+from app.models import User, UserRole
 from app.repositories.product import ProductRepository
 from app.repositories.user import UserRepository
 from app.services.cache import ProductCache
@@ -33,6 +34,7 @@ from app.services.user import UserService
 
 __all__ = [
     "CurrentUser",
+    "AdminUser",
     "DBSession",
     "OrderServiceDep",
     "PaymentServiceDep",
@@ -55,6 +57,7 @@ __all__ = [
     "get_user_repository",
     "get_user_service",
     "oauth2_scheme",
+    "require_admin",
 ]
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/login")
@@ -115,6 +118,19 @@ async def get_current_active_user(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account is disabled",
         )
+    return current_user
+
+
+async def require_admin(
+    current_user: Annotated[User, Depends(get_current_active_user)],
+) -> User:
+    """管理员守卫：普通用户调用管理动作返回 403。
+
+    角色从数据库读（`get_current_user` 每请求加载一次用户），而不是塞进
+    JWT：token 签发后角色被降级时，旧 token 不该继续拥有管理权限。
+    """
+    if current_user.role is not UserRole.ADMIN:
+        raise ForbiddenError("需要管理员权限", code="ADMIN_REQUIRED")
     return current_user
 
 
@@ -188,6 +204,7 @@ DBSession = Annotated[AsyncSession, Depends(get_db)]
 RedisClient = Annotated[aioredis.Redis, Depends(get_redis)]
 UserRepo = Annotated[UserRepository, Depends(get_user_repository)]
 CurrentUser = Annotated[User, Depends(get_current_active_user)]
+AdminUser = Annotated[User, Depends(require_admin)]
 UserServiceDep = Annotated[UserService, Depends(get_user_service)]
 ProductServiceDep = Annotated[ProductService, Depends(get_product_service)]
 OrderServiceDep = Annotated[OrderService, Depends(get_order_service)]

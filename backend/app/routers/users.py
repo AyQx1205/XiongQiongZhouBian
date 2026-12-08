@@ -2,7 +2,9 @@ import uuid
 
 from fastapi import APIRouter, status
 
+from app.core.exceptions import NotFoundError
 from app.dependencies import CurrentUser, UserServiceDep
+from app.models.user import UserRole
 from app.schemas import MessageResponse, UserResponse, UserUpdate
 
 router = APIRouter(prefix="/users", tags=["Users"])
@@ -46,6 +48,15 @@ async def delete_me(
     "/{user_id}",
     response_model=UserResponse,
 )
-async def get_user(user_id: uuid.UUID, service: UserServiceDep) -> UserResponse:
+async def get_user(
+    user_id: uuid.UUID, current_user: CurrentUser, service: UserServiceDep
+) -> UserResponse:
+    """按 id 查用户：只能查自己，管理员可以查任何人。
+
+    他人的 id 返回 404 而不是 403：403 等于承认这个 id 存在，可以被用来
+    枚举用户（审计 SEC-04）。
+    """
+    if user_id != current_user.id and current_user.role is not UserRole.ADMIN:
+        raise NotFoundError("User not found")
     user = await service.get_by_id(user_id)
     return UserResponse.model_validate(user)

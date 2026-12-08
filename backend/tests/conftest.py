@@ -144,3 +144,28 @@ async def client(
     ) as ac:
         yield ac
     app.dependency_overrides.clear()
+
+
+@pytest_asyncio.fixture(scope="function")
+async def admin_headers(db_session: AsyncSession) -> dict[str, str]:
+    """管理员请求头。
+
+    管理员用户直接建在 `db_session` 里（同一事务），`get_current_user`
+    用同一个 session 查询，所以不需要额外提交。
+    """
+    import uuid as _uuid
+
+    from app.models.user import User, UserRole
+    from app.services.auth import create_access_token, hash_password
+
+    user = User(
+        email=f"admin-{_uuid.uuid4().hex[:8]}@example.com",
+        hashed_password=hash_password("AdminPass1"),
+        first_name="Admin",
+        last_name="User",
+        is_active=True,
+        role=UserRole.ADMIN,
+    )
+    db_session.add(user)
+    await db_session.flush()
+    return {"Authorization": f"Bearer {create_access_token(str(user.id))}"}

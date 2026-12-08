@@ -11,7 +11,7 @@ from app.models.limit import UserPurchaseStat
 from app.models.order import Order, OrderItem, OrderState
 from app.models.outbox import Outbox, OutboxStatus, ProcessedEvent
 from app.models.product import Product, ProductKind, ProductStatus, Sku
-from app.models.user import User
+from app.models.user import User, UserRole
 from app.models.virtual import (
     CodeStatus,
     VirtualCode,
@@ -37,6 +37,7 @@ __all__ = [
     "Rarity",
     "Sku",
     "User",
+    "UserRole",
     "UserPurchaseStat",
     "VirtualCode",
     "VirtualCodePool",

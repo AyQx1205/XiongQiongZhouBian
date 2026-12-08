@@ -7,13 +7,26 @@ MySQL 没有原生 UUID 类型，SQLAlchemy 的通用 `Uuid` 在 MySQL 上渲染
 `CHAR(32)`，Python 侧仍然是 `uuid.UUID` 对象——调用方无需感知差异。
 """
 
+import enum
 import uuid
 from datetime import datetime
 
 from sqlalchemy import Boolean, DateTime, String, Uuid, func
+from sqlalchemy import Enum as SAEnum
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
+
+
+class UserRole(str, enum.Enum):
+    """权限角色。
+
+    只有两档：普通用户与管理员。业务上需要更细的权限时再加，而不是现在就
+    引入一套 RBAC 表——当前只有「商品/SKU 写接口」一类管理动作，用枚举足够。
+    """
+
+    USER = "USER"
+    ADMIN = "ADMIN"
 
 
 class User(Base):
@@ -51,6 +64,16 @@ class User(Base):
         Boolean,
         default=False,
         nullable=False,
+    )
+    role: Mapped[UserRole] = mapped_column(
+        SAEnum(
+            UserRole,
+            name="user_role",
+            values_callable=lambda members: [member.value for member in members],
+        ),
+        nullable=False,
+        default=UserRole.USER,
+        server_default=UserRole.USER.value,
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

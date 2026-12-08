@@ -10,7 +10,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Query, status
 
-from app.dependencies import DBSession, ProductServiceDep
+from app.dependencies import AdminUser, DBSession, ProductServiceDep
 from app.models.product import ProductStatus
 from app.schemas import (
     BoxOddsResponse,
@@ -31,7 +31,7 @@ router = APIRouter(prefix="/products", tags=["Products"])
 
 @router.post("", response_model=ProductDetail, status_code=status.HTTP_201_CREATED)
 async def create_product(
-    data: ProductCreate, service: ProductServiceDep
+    data: ProductCreate, service: ProductServiceDep, _admin: AdminUser
 ) -> ProductDetail:
     product = await service.create(data)
     return ProductDetail.model_validate(product)
@@ -79,7 +79,10 @@ async def get_box_odds(product_id: uuid.UUID, session: DBSession) -> BoxOddsResp
 
 @router.patch("/{product_id}", response_model=ProductDetail)
 async def update_product(
-    product_id: uuid.UUID, data: ProductUpdate, service: ProductServiceDep
+    product_id: uuid.UUID,
+    data: ProductUpdate,
+    service: ProductServiceDep,
+    _admin: AdminUser,
 ) -> ProductDetail:
     product = await service.update(product_id, data)
     return ProductDetail.model_validate(product)
@@ -91,7 +94,10 @@ async def update_product(
     status_code=status.HTTP_201_CREATED,
 )
 async def add_sku(
-    product_id: uuid.UUID, data: SkuCreate, service: ProductServiceDep
+    product_id: uuid.UUID,
+    data: SkuCreate,
+    service: ProductServiceDep,
+    _admin: AdminUser,
 ) -> SkuResponse:
     sku = await service.add_sku(product_id, data)
     return SkuResponse.model_validate(sku)

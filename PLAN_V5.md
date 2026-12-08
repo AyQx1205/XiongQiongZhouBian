@@ -566,6 +566,26 @@ processed_events(event_id CHAR(36) PK, consumer VARCHAR(64), processed_at DATETI
 - `scripts/chaos.py` 若用 IDE 自带 Python 运行可能无法访问 Docker 命名
   管道，改用系统 Python（已写进 runbook §9）。
 
+### M2 — 最小 RBAC（✅ 2026-12-08，补做）
+
+| 提交 | 内容 |
+|---|---|
+| （本次） | `users.role`（USER/ADMIN）、`require_admin`、商品写接口收口、用户详情本人/管理员、`grant_admin` CLI |
+
+**为什么现在补**：安全审计里最刺眼的一条是「商品写接口裸奔」——任何人都能
+改价/下架。原计划的管理端（概率配置、码池导入 UI）仍然用 CLI，因为还没有
+前端；但**管理动作必须先有权限边界**，这一步不能等。
+
+**实现要点**
+
+- 角色每请求从数据库读，不写进 JWT：签发后降级要立即生效。
+- `GET /users/{id}` 改为本人或管理员，他人 404（403 会泄露 id 是否存在）。
+- 管理员由 `scripts/grant_admin.py` 授予，没有自助升级入口。
+- 管理端 UI 仍未做：概率配置/码池导入走 CLI，这是明确的遗留。
+
+**验收**：6 条 RBAC 测试（匿名 401、普通用户 403、管理员 201、越权改/加
+SKU 403、用户详情 self/admin/他人 404）；迁移 0009 通过一致性检查。
+
 ### v5 完成情况
 
 | 里程碑 | 状态 | 提交 | 测试 |
@@ -576,3 +596,4 @@ processed_events(event_id CHAR(36) PK, consumer VARCHAR(64), processed_at DATETI
 | M4 限购与风控 | ✅ | 3 | 246 |
 | M5 盲盒 | ✅ | 3 | 256 |
 | M6 压测与交付 | ✅ | 7 | 256 |
+| M2 最小 RBAC（补做） | ✅ | 1 | 258 |
