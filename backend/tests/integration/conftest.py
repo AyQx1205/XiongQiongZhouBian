@@ -30,6 +30,8 @@ from app.services.projection import StockProjection
 
 # 按外键依赖倒序清理；不清理会让后续用例看到残留行
 CLEANUP_TABLES = (
+    "processed_events",
+    "outbox",
     "idempotency_keys",
     "order_items",
     "orders",

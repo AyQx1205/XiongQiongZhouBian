@@ -115,6 +115,22 @@ OUTBOX_PENDING = Gauge(
     ["status"],
 )
 
+# 入队次数（按事件类型）。与 outbox_pending 一起看：入队持续增长而 SENT
+# 不动，说明 relay 卡住或 broker 不可达。
+OUTBOX_ENQUEUED_TOTAL = Counter(
+    "outbox_enqueued_total",
+    "outbox 入队事件数",
+    ["event_type"],
+)
+
+# relay 的投递结果：sent / retry / failed。
+# `retry` 持续增长但 `sent` 不涨 = broker 或网络有问题，而不是业务量问题。
+OUTBOX_PUBLISHED_TOTAL = Counter(
+    "outbox_published_total",
+    "outbox 投递结果",
+    ["result"],
+)
+
 OUTBOX_COLLECT_ERRORS_TOTAL = Counter(
     "outbox_collect_errors_total",
     "outbox 积压采集失败次数",
@@ -255,6 +271,15 @@ def observe_cache(state: str) -> None:
     （Redis 调用失败）。两者混在一层做都会让口径变形，理由见指标定义处。
     """
     CACHE_LOOKUPS_TOTAL.labels(state).inc()
+
+
+def observe_outbox_enqueued(event_type: str) -> None:
+    OUTBOX_ENQUEUED_TOTAL.labels(event_type).inc()
+
+
+def observe_outbox_published(result: str) -> None:
+    """`result`: sent / retry / failed。"""
+    OUTBOX_PUBLISHED_TOTAL.labels(result).inc()
 
 
 def sample(name: str, **labels: Any) -> float | None:
