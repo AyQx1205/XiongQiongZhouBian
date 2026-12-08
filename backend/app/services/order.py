@@ -21,6 +21,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.core.exceptions import BadRequestError, ConflictError, NotFoundError
 from app.core.metrics import observe_stock_op
 from app.database import register_after_commit
@@ -30,6 +31,18 @@ from app.models.order import Order, OrderItem, OrderState
 from app.models.product import Product, ProductStatus, Sku
 from app.services.clock import db_now
 from app.services.inventory import StockResult, release_stock, reserve_stock
+from app.services.limit import (
+    CACHE_TTL_SECONDS,
+    PurchaseRequirement,
+    aggregate_requirements,
+    count_address_accounts,
+    enforce_purchase_limits,
+    hash_address,
+    limit_key,
+    per_product_quantities,
+    product_ids_for_skus,
+    release_purchase_quota,
+)
 from app.services.projection import StockProjection
 
 logger = logging.getLogger(__name__)
@@ -72,6 +85,17 @@ class InsufficientStock(Exception):
 class ReserveOutcome:
     order: Order
     created: bool  # False 表示命中幂等键，返回的是原订单
+
+
+@dataclass(frozen=True)
+class PricedItem:
+    """下单明细：价格快照 + 商品维度信息（限购要按 product 聚合）。"""
+
+    sku_id: uuid.UUID
+    qty: int
+    price: Decimal
+    product_id: uuid.UUID
+    max_per_user: int | None
 
 
 def generate_order_no(now: datetime | None = None) -> str:
@@ -236,6 +260,7 @@ class OrderService:
         user_id: uuid.UUID,
         items: list[tuple[uuid.UUID, int]],
         idem_key: str,
+        address: str | None = None,
     ) -> ReserveOutcome:
         """完整预占事务（§4.2）。
 
@@ -248,7 +273,7 @@ class OrderService:
 
         for attempt in range(2):
             try:
-                outcome = await self._reserve_once(user_id, items, idem_key)
+                outcome = await self._reserve_once(user_id, items, idem_key, address)
             except IntegrityError as exc:
                 if not _is_duplicate_idempotency_key(exc):
                     observe_stock_op("reserve", "error")
@@ -297,6 +322,7 @@ class OrderService:
         user_id: uuid.UUID,
         items: list[tuple[uuid.UUID, int]],
         idem_key: str,
+        address: str | None = None,
     ) -> ReserveOutcome:
         # 时间戳统一取 DB 时钟：写 `expire_at` 的时钟必须和
         # `close_expired` 判过期的时钟（SQL `NOW(3)`）是同一个。
@@ -311,7 +337,38 @@ class OrderService:
 
         # 2. 价格快照 + 在售校验
         priced = await self._price_items(items)
-        amount_total = sum((price * qty for _, qty, price in priced), Decimal("0.00"))
+        amount_total = sum((item.price * item.qty for item in priced), Decimal("0.00"))
+
+        # 3. 地址风控：同一地址关联的账号过多 → 拒绝（启发式，宁可误伤）
+        address_hash = hash_address(address)
+        if address_hash is not None:
+            product_ids = sorted({item.product_id for item in priced})
+            accounts = await count_address_accounts(
+                self.session,
+                address_hash=address_hash,
+                product_ids=product_ids,
+                exclude_user_id=user_id,
+            )
+            if accounts >= settings.risk_address_user_limit:
+                raise ConflictError(
+                    "该收货地址关联的账号过多，订单已拦截",
+                    code="RISK_ADDRESS_LIMIT",
+                    details={
+                        "product_ids": [str(pid) for pid in product_ids],
+                        "accounts": accounts,
+                    },
+                )
+
+        # 4. 限购：与库存同一套「条件更新 + 事务内占用」
+        requirements = aggregate_requirements(
+            [
+                (item.sku_id, item.qty, item.product_id, item.max_per_user)
+                for item in priced
+            ]
+        )
+        await enforce_purchase_limits(
+            self.session, user_id=user_id, requirements=requirements
+        )
 
         now = await db_now(self.session)
         order = Order(
@@ -322,28 +379,34 @@ class OrderService:
             expire_at=now + ORDER_TTL,
             created_at=now,
             updated_at=now,
+            address_hash=address_hash,
             items=[
-                OrderItem(order_no=order_no, sku_id=sku_id, qty=qty, price=price)
-                for sku_id, qty, price in priced
+                OrderItem(
+                    order_no=order_no,
+                    sku_id=item.sku_id,
+                    qty=item.qty,
+                    price=item.price,
+                )
+                for item in priced
             ],
         )
         self.session.add(order)
         await self.session.flush()
 
-        # 3. 逐 SKU 扣减。**必须按 sku_id 升序**：两个订单交叉持有 SKU 锁时，
+        # 5. 逐 SKU 扣减。**必须按 sku_id 升序**：两个订单交叉持有 SKU 锁时，
         #    固定顺序能避免循环等待（死锁）。
-        for sku_id, qty, _ in priced:
-            result = await reserve_stock(self.session, sku_id, qty)
+        for item in priced:
+            result = await reserve_stock(self.session, item.sku_id, item.qty)
             if result is StockResult.MISSING:
                 # 没开售不是「抢不到」，是配置错误 —— 不落 REJECTED（§3.4）
-                raise NotFoundError(f"SKU {sku_id} 未开售", code="SKU_NOT_ON_SALE")
+                raise NotFoundError(f"SKU {item.sku_id} 未开售", code="SKU_NOT_ON_SALE")
             if result is not StockResult.OK:
                 available = await self.session.scalar(
-                    select(Inventory.available).where(Inventory.sku_id == sku_id)
+                    select(Inventory.available).where(Inventory.sku_id == item.sku_id)
                 )
-                raise InsufficientStock(sku_id, available or 0)
+                raise InsufficientStock(item.sku_id, available or 0)
 
-        # 4. CREATED → RESERVED
+        # 6. CREATED → RESERVED
         if not await self.transition(order_no, OrderState.CREATED, OrderState.RESERVED):
             raise ConflictError("订单状态已变更", code="ORDER_STATE_CONFLICT")
 
@@ -353,7 +416,8 @@ class OrderService:
         order.state = OrderState.RESERVED
 
         await self.session.flush()
-        self._schedule_projection([(sku_id, -qty) for sku_id, qty, _ in priced])
+        self._schedule_projection([(item.sku_id, -item.qty) for item in priced])
+        self._schedule_limit_bump(user_id, requirements)
         return ReserveOutcome(order=order, created=True)
 
     def _schedule_projection(self, deltas: list[tuple[uuid.UUID, int]]) -> None:
@@ -380,8 +444,8 @@ class OrderService:
 
     async def _price_items(
         self, items: list[tuple[uuid.UUID, int]]
-    ) -> list[tuple[uuid.UUID, int, Decimal]]:
-        """读价格并校验商品在售。
+    ) -> list[PricedItem]:
+        """读价格、在售状态与限购配置。
 
         按 sku_id 排序返回，让后面扣库存的顺序与参数顺序无关——这是防死锁的
         前提：两个请求即使传参顺序相反，也会以同一顺序加锁。
@@ -394,25 +458,106 @@ class OrderService:
         sku_ids = [sku_id for sku_id, _ in ordered]
         rows = (
             await self.session.execute(
-                select(Sku.id, Sku.price, Product.status)
+                select(
+                    Sku.id,
+                    Sku.price,
+                    Product.status,
+                    Sku.product_id,
+                    Product.max_per_user,
+                )
                 .join(Product, Sku.product_id == Product.id)
                 .where(Sku.id.in_(sku_ids))
             )
         ).all()
 
-        price_map = {row[0]: (row[1], row[2]) for row in rows}
-        priced: list[tuple[uuid.UUID, int, Decimal]] = []
+        info = {row[0]: row for row in rows}
+        priced: list[PricedItem] = []
         for sku_id, qty in ordered:
-            if sku_id not in price_map:
+            row = info.get(sku_id)
+            if row is None:
                 raise NotFoundError(f"SKU {sku_id} 不存在", code="SKU_NOT_FOUND")
-            price, status = price_map[sku_id]
+            _, price, status, product_id, max_per_user = row
             if status is not ProductStatus.ON_SALE:
                 # 下架的商品不可下单（T04 验收②）
                 raise BadRequestError(
                     "商品已下架，无法下单", code="PRODUCT_NOT_ON_SALE"
                 )
-            priced.append((sku_id, qty, price))
+            priced.append(
+                PricedItem(
+                    sku_id=sku_id,
+                    qty=qty,
+                    price=price,
+                    product_id=product_id,
+                    max_per_user=max_per_user,
+                )
+            )
         return priced
+
+    async def purchase_requirements(
+        self, items: list[tuple[uuid.UUID, int]]
+    ) -> list[PurchaseRequirement]:
+        """给路由层的 Redis 预检用：只读限购配置，不做在售/价格校验。
+
+        单独一个轻量查询，而不是复用 `_price_items`：预检发生在闸门之前，
+        不该因为「商品下架」提前抛业务异常——那是下单事务里才该给的结论。
+        """
+        sku_ids = [sku_id for sku_id, _ in items]
+        if not sku_ids:
+            return []
+        rows = (
+            await self.session.execute(
+                select(Sku.id, Sku.product_id, Product.max_per_user)
+                .join(Product, Sku.product_id == Product.id)
+                .where(Sku.id.in_(sku_ids))
+            )
+        ).all()
+        info = {row[0]: (row[1], row[2]) for row in rows}
+        priced = [
+            (sku_id, qty, info[sku_id][0], info[sku_id][1])
+            for sku_id, qty in items
+            if sku_id in info
+        ]
+        return aggregate_requirements(priced)
+
+    def _schedule_limit_bump(
+        self, user_id: uuid.UUID, requirements: list[PurchaseRequirement]
+    ) -> None:
+        """提交后更新 Redis 限购计数。
+
+        和库存投影同样的理由：事务内写缓存一旦回滚就会「多算一次购买」，
+        用户会被自己没买成的订单挡住。缓存的 TTL 只是兜底，真正的一致性
+        永远由数据库裁决。
+        """
+        if self.projection is None or not requirements:
+            return
+        redis = self.projection.redis
+
+        async def bump() -> None:
+            pipe = redis.pipeline()
+            for requirement in requirements:
+                key = limit_key(user_id, requirement.product_id)
+                pipe.incrby(key, requirement.qty)
+                pipe.expire(key, CACHE_TTL_SECONDS)
+            await pipe.execute()
+
+        register_after_commit(self.session, bump)
+
+    def _schedule_limit_release(
+        self,
+        user_id: uuid.UUID,
+        quantities: dict[uuid.UUID, int],
+    ) -> None:
+        if self.projection is None or not quantities:
+            return
+        redis = self.projection.redis
+
+        async def release() -> None:
+            pipe = redis.pipeline()
+            for product_id, qty in quantities.items():
+                pipe.decrby(limit_key(user_id, product_id), qty)
+            await pipe.execute()
+
+        register_after_commit(self.session, release)
 
     async def find_existing(
         self, user_id: uuid.UUID, idem_key: str
@@ -476,7 +621,7 @@ class OrderService:
             now = await db_now(self.session)
             order_no = generate_order_no(now)
             amount_total = sum(
-                (price * qty for _, qty, price in priced), Decimal("0.00")
+                (item.price * item.qty for item in priced), Decimal("0.00")
             )
             self.session.add(
                 IdempotencyKey(user_id=user_id, idem_key=idem_key, order_no=order_no)
@@ -492,9 +637,12 @@ class OrderService:
                     updated_at=now,
                     items=[
                         OrderItem(
-                            order_no=order_no, sku_id=sku_id, qty=qty, price=price
+                            order_no=order_no,
+                            sku_id=item.sku_id,
+                            qty=item.qty,
+                            price=item.price,
                         )
-                        for sku_id, qty, price in priced
+                        for item in priced
                     ],
                 )
             )
@@ -539,5 +687,18 @@ async def release_order(
             observe_stock_op("release", result.value)
             raise InvalidTransition(f"订单 {order.order_no} 归还库存失败：{result}")
     service._schedule_projection([(item.sku_id, item.qty) for item in items])
+
+    # 归还限购额度：取消/超时后用户应该能重新买，否则「点错一次少买一件」
+    # 会变成客服工单。按商品聚合，和占用时的粒度保持一致。
+    product_map = await product_ids_for_skus(session, [item.sku_id for item in items])
+    quotas = per_product_quantities(
+        [(item.sku_id, item.qty) for item in items], product_map
+    )
+    for product_id, qty in quotas.items():
+        await release_purchase_quota(
+            session, user_id=order.user_id, product_id=product_id, qty=qty
+        )
+    service._schedule_limit_release(order.user_id, quotas)
+
     observe_stock_op("release", "ok")
     return True

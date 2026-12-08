@@ -35,6 +35,7 @@ CLEANUP_TABLES = (
     "virtual_deliveries",
     "virtual_codes",
     "virtual_code_pools",
+    "user_purchase_stats",
     "idempotency_keys",
     "order_items",
     "orders",

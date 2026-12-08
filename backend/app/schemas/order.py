@@ -27,6 +27,9 @@ class OrderItemCreate(BaseModel):
 
 class OrderCreate(BaseModel):
     items: list[OrderItemCreate] = Field(min_length=1, max_length=20)
+    # 收货地址（可选）：只用于风控哈希与后续履约，当前不落明文。
+    # 上限 200 字符足够容纳中文地址 + 备注。
+    address: str | None = Field(default=None, max_length=200)
 
     @model_validator(mode="after")
     def _no_duplicate_sku(self) -> "OrderCreate":

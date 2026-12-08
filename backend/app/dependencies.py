@@ -24,6 +24,7 @@ from app.models import User
 from app.repositories.product import ProductRepository
 from app.repositories.user import UserRepository
 from app.services.cache import ProductCache
+from app.services.limit import PurchaseLimitGate
 from app.services.order import OrderService
 from app.services.payment import PaymentService
 from app.services.product import ProductService
@@ -43,6 +44,7 @@ __all__ = [
     "get_current_active_user",
     "get_current_user",
     "get_db",
+    "get_limit_gate",
     "get_order_service",
     "get_payment_service",
     "get_product_repository",
@@ -161,6 +163,12 @@ async def get_stock_gate(
     return StockGate(redis)
 
 
+async def get_limit_gate(
+    redis: Annotated[aioredis.Redis, Depends(get_redis)],
+) -> PurchaseLimitGate:
+    return PurchaseLimitGate(redis)
+
+
 async def get_order_service(
     session: Annotated[AsyncSession, Depends(get_db)],
     projection: Annotated[StockProjection, Depends(get_projection)],
@@ -183,5 +191,6 @@ CurrentUser = Annotated[User, Depends(get_current_active_user)]
 UserServiceDep = Annotated[UserService, Depends(get_user_service)]
 ProductServiceDep = Annotated[ProductService, Depends(get_product_service)]
 OrderServiceDep = Annotated[OrderService, Depends(get_order_service)]
+PurchaseLimitGateDep = Annotated[PurchaseLimitGate, Depends(get_limit_gate)]
 PaymentServiceDep = Annotated[PaymentService, Depends(get_payment_service)]
 StockGateDep = Annotated[StockGate, Depends(get_stock_gate)]

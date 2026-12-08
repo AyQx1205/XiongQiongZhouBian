@@ -26,6 +26,7 @@ from app.dependencies import (
     DBSession,
     OrderServiceDep,
     PaymentServiceDep,
+    PurchaseLimitGateDep,
     StockGateDep,
 )
 from app.models.order import OrderState
@@ -72,6 +73,7 @@ async def create_order(
     current_user: CurrentUser,
     service: OrderServiceDep,
     gate: StockGateDep,
+    limit_gate: PurchaseLimitGateDep,
     response: Response,
     idem_key: Annotated[
         str, Header(alias="Idempotency-Key", min_length=8, max_length=64)
@@ -90,7 +92,13 @@ async def create_order(
     if existing is not None:
         return _replay(existing, response)
 
-    # ② 闸门：只读 Redis，明确不足时直接拒，连 DB 连接都不用取
+    # ② 限购前置：只读 Redis 计数，明确超限直接拒；数据库仍是最终裁决
+    requirements = await service.purchase_requirements(
+        [(item.sku_id, item.qty) for item in payload.items]
+    )
+    await limit_gate.check(user_id=current_user.id, requirements=requirements)
+
+    # ③ 库存闸门：只读 Redis，明确不足时直接拒，连 DB 连接都不用取
     for item in payload.items:
         if await gate.check(item.sku_id, item.qty) is GateDecision.REJECT:
             raise ConflictError(
@@ -99,12 +107,13 @@ async def create_order(
                 details={"source": "gate", "sku_id": str(item.sku_id)},
             )
 
-    # ③ 预占事务
+    # ④ 预占事务
     try:
         outcome = await service.reserve(
             user_id=current_user.id,
             items=[(item.sku_id, item.qty) for item in payload.items],
             idem_key=idem_key,
+            address=payload.address,
         )
     except InsufficientStock as exc:
         raise ConflictError(
