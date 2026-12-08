@@ -491,7 +491,41 @@ processed_events(event_id CHAR(36) PK, consumer VARCHAR(64), processed_at DATETI
   死数据。接 RBAC 后把 `RISK_ADDRESS_LIMIT` 的抛错换成写入审核表即可。
 - 未做设备指纹/支付账号维度；需要先有数据采集。
 
+### M5 — 盲盒（✅ 2026-12-08）
+
+| 提交 | 内容 |
+|---|---|
+| `2c13f4e` | `products.kind` / `odds_version`、`box_variants`、`box_draws` + 迁移 0008 |
+| `a506093` | 确定性抽盒、概率公示、支付后揭示、取消归还、复盘脚本 |
+
+**实现要点**
+
+- `seed = HMAC(draw_seed_secret, order_no:sku:seq)`：同一订单任何时刻复算
+  结果一致；密钥不落库、结果落库，轮换密钥不影响历史。
+- 首抽按**全量权重**（与公示一致），命中款售罄后从有库存款按权重顺延，
+  `fallback_attempts` 记录顺延次数；`box_draws.odds_snapshot` 保存当时权重。
+- 抽盒在**预占事务内**完成：支付后抽会出现「付了钱没货发」；支付前不揭示，
+  避免「抽到隐藏款不付款」占住稀缺款。
+- 两层库存同事务：SKU `available` 与款式 `available` 各 -1；取消/超时
+  `release_draws` 各 +1 并标记 `released_at`（记录保留用于审计）。
+- `seed_blindbox` 校验「款式总数之和 == SKU 库存总数」，否则拒绝执行。
+
+**验收结果**
+
+- `pytest -q`：**256 passed**（42 单元 + 214 集成），0 skipped。
+- 用例覆盖：概率/版本公示、未支付不可见、支付后揭示且重复查询一致、
+  seed 复算一致、常规款售罄后 10 单全部落在兜底款、全部售罄整单回滚
+  （库存/provider 无残留）、取消后款式库存归还、两层守恒、越权 404。
+- 迁移：`upgrade → check → downgrade` 通过（0008）。
+
+**遗留**
+
+- `replay_draws` 只能严格验证**首抽**：顺延依赖「当时各款剩余量」，没有
+  逐次快照。`fallback_attempts` + 权重快照足以人工复核，但做不到全自动判定。
+- 未做「整套/端盒不重复」玩法；需要按盒维护款式集合，属于玩法扩展而不是
+  基础能力。
+
 ### 下一步
 
-**M5 盲盒**（4.5 人日）：款式/稀有度/概率、服务端确定性随机、概率版本审计、
-支付后揭示；完成后进入 M6 压测与交付。
+**M6 压测与交付**：Prometheus 告警规则、k6 三场景报告、故障演练脚本、
+`make demo` 与 README/runbook 收尾。

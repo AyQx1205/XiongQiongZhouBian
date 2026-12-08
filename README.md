@@ -147,10 +147,11 @@ service 只 `flush()`，不自己 `commit()`（T07 的预占事务是例外，�
 | P3 订单与异步 | T13 Outbox + MQ 事件（v5 M1） | ✅ |
 | P3 订单与异步 | v5 M3 虚拟道具（码池 / 发码 / 核销） | ✅ |
 | P3 订单与异步 | v5 M4 限购与地址风控 | ✅ |
+| P3 订单与异步 | v5 M5 盲盒抽盒 | ✅ |
 | P4 监控与压测 | T14 监控与健康检查 | ✅ |
 | P4 监控与压测 | T15 压测、T16 文档与 CI | 🟡 CI 已完成（v5 M0） |
 
-测试：**246 passing**（42 单元 + 204 集成）。核心验收 **200 并发抢 100 件，成交 100、超卖 0**。
+测试：**256 passing**（42 单元 + 214 集成）。核心验收 **200 并发抢 100 件，成交 100、超卖 0**。
 
 质量门禁（`.github/workflows/ci.yml`，本地等价命令 `make check`）：
 `ruff check` → `ruff format --check` → `alembic upgrade head && alembic check`
@@ -243,6 +244,34 @@ curl -X POST localhost:8000/api/v1/codes/redeem \
 先累加再回读，只有一个能读到 `qty <= limit`，另一个整单回滚。和库存扣减
 是同一个模式。
 
+## 盲盒（M5）
+
+```bash
+# 1. 配置款式：名称:稀有度:权重:总数（概率 = 权重 / 权重和）
+python -m scripts.seed_blindbox --product <uuid> --sku <uuid> \
+  --variant "常规款:COMMON:70:70" \
+  --variant "稀有款:RARE:25:25" \
+  --variant "隐藏款:HIDDEN:5:5"
+
+# 2. 概率公示
+curl localhost:8000/api/v1/products/<uuid>/odds
+
+# 3. 下单 → 支付 → 开盒（支付前 revealed=false）
+curl localhost:8000/api/v1/orders/<order_no>/box -H "Authorization: Bearer $TOKEN"
+
+# 4. 复盘任意一笔抽盒：用落库的 seed 复算首抽
+python -m scripts.replay_draws --order <order_no>
+```
+
+| 规则 | 实现 |
+|---|---|
+| 结果不可预测 | `seed = HMAC(draw_seed_secret, order_no:sku:seq)`，客户端拿不到密钥 |
+| 同单同结果 | seed 与结果都落库，重复查询不会重抽 |
+| 支付后才可见 | 预占时抽并落库，`/box` 在 `state != PAID` 时只返回 `revealed=false` |
+| 售罄重抽 | 首抽按全量权重；命中款售罄则从有库存款按权重顺延，`fallback_attempts` 留痕 |
+| 两层守恒 | `sum(box_variants.available) == inventory.available`，取消/超时两边一起还 |
+| 可审计 | 每次抽盒记录 seed、权重快照、概率版本，`replay_draws` 可复算 |
+
 ## 已实现的机制
 
 | 机制 | 位置 | 一句话说明 |
@@ -263,6 +292,9 @@ curl -X POST localhost:8000/api/v1/codes/redeem \
 | 每人限购 | `services/limit.py` | 先占用再回读校验，超限整单回滚；取消/超时归还额度 |
 | 同地址风控 | `services/limit.py` | 地址只存哈希；同地址 + 同商品 30 天内 ≥3 个账号 → 拒绝 |
 | 限购缓存 | `PurchaseLimitGate` | Redis 只做前置拒绝，数据库是最终裁决；提交后才回写 |
+| 确定性抽盒 | `services/blindbox.py` | `HMAC(secret, order_no:sku:seq)`，同单同结果，客户端不可预测 |
+| 概率审计 | `box_draws` | 落 seed / 权重快照 / fallback_attempts，`replay_draws` 可复算 |
+| 两层库存 | `box_variants` + `inventory` | 盒子数与款式数同事务增减，取消时一起归还 |
 | 状态机 | `services/order.py` | 条件更新，`PAYING→CANCELLED` 被禁止 |
 | 缓存三件套 | `services/cache.py` | 空值缓存 / 互斥锁 / TTL 抖动，Redis 挂了直查 DB |
 | 提交后投影 | `database.register_after_commit` | 投影只在 `COMMIT` 成功后写，回滚不影响 Redis |
