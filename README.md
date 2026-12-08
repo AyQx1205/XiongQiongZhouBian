@@ -146,10 +146,11 @@ service 只 `flush()`，不自己 `commit()`（T07 的预占事务是例外，�
 | P3 订单与异步 | T10 订单接口、T11 支付桩、T12 取消与超时关单 | ✅ |
 | P3 订单与异步 | T13 Outbox + MQ 事件（v5 M1） | ✅ |
 | P3 订单与异步 | v5 M3 虚拟道具（码池 / 发码 / 核销） | ✅ |
+| P3 订单与异步 | v5 M4 限购与地址风控 | ✅ |
 | P4 监控与压测 | T14 监控与健康检查 | ✅ |
 | P4 监控与压测 | T15 压测、T16 文档与 CI | 🟡 CI 已完成（v5 M0） |
 
-测试：**235 passing**（42 单元 + 193 集成）。核心验收 **200 并发抢 100 件，成交 100、超卖 0**。
+测试：**246 passing**（42 单元 + 204 集成）。核心验收 **200 并发抢 100 件，成交 100、超卖 0**。
 
 质量门禁（`.github/workflows/ci.yml`，本地等价命令 `make check`）：
 `ruff check` → `ruff format --check` → `alembic upgrade head && alembic check`
@@ -219,6 +220,29 @@ curl -X POST localhost:8000/api/v1/codes/redeem \
 实现位置：`services/virtual.py`（发码/核销/导入）、`consumers/order_paid.py`
 （支付事件消费者）、`scripts/import_codes.py`（CLI）。
 
+## 限购与地址风控（M4）
+
+```jsonc
+// POST /api/v1/orders
+{
+  "items": [{"sku_id": "...", "qty": 2}],
+  "address": "北京市朝阳区..."   // 可选；只存 sha256(pepper:规范化地址)
+}
+```
+
+- **限购**：`products.max_per_user`（按商品聚合所有 SKU）。下单事务里先累加
+  `user_purchase_stats`、再回读校验，超限抛 409 并整单回滚；取消/超时关单
+  会把额度还回去。Redis 里 `limit:{product}:{user}` 只做前置拒绝，回写在
+  `COMMIT` 之后，挂了 fail-open。
+- **风控**：同一 `address_hash` + 同一商品 + 30 天内 ≥3 个**其他账号**下单，
+  第 4 个账号被拒绝（`RISK_ADDRESS_LIMIT`）。阈值与窗口在 `config.py` 可调。
+  这是启发式规则，宁可误伤家庭用户，也不放黄牛批量下单；接人工审核时把
+  “拒绝”换成“进队列”即可。
+
+**为什么先占用再校验**：并发下「读-判断-写」会让两个请求同时看到旧值；
+先累加再回读，只有一个能读到 `qty <= limit`，另一个整单回滚。和库存扣减
+是同一个模式。
+
 ## 已实现的机制
 
 | 机制 | 位置 | 一句话说明 |
@@ -236,6 +260,9 @@ curl -X POST localhost:8000/api/v1/codes/redeem \
 | 发码幂等 | `virtual_deliveries` | `(order_no, sku_id)` 主键，重投/重试只发一批 |
 | 一次性核销 | `services/virtual.py` | `FOR UPDATE` 锁定读 + `ISSUED→REDEEMED`，并发第二个请求 409 |
 | 核销限流 | `core/ratelimit.py` | Redis 固定窗口 10 次/分钟；Redis 挂时 fail-open |
+| 每人限购 | `services/limit.py` | 先占用再回读校验，超限整单回滚；取消/超时归还额度 |
+| 同地址风控 | `services/limit.py` | 地址只存哈希；同地址 + 同商品 30 天内 ≥3 个账号 → 拒绝 |
+| 限购缓存 | `PurchaseLimitGate` | Redis 只做前置拒绝，数据库是最终裁决；提交后才回写 |
 | 状态机 | `services/order.py` | 条件更新，`PAYING→CANCELLED` 被禁止 |
 | 缓存三件套 | `services/cache.py` | 空值缓存 / 互斥锁 / TTL 抖动，Redis 挂了直查 DB |
 | 提交后投影 | `database.register_after_commit` | 投影只在 `COMMIT` 成功后写，回滚不影响 Redis |
