@@ -59,6 +59,9 @@ class Order(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime3, nullable=False, server_default=func.now(3)
     )
+    # 收货地址的哈希（不存明文）。用于识别「同一地址多个账号」的黄牛行为，
+    # 也避免把用户的真实地址散落在订单表里。
+    address_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
 
     items: Mapped[list["OrderItem"]] = relationship(
         back_populates="order", cascade="all, delete-orphan", lazy="selectin"
@@ -71,6 +74,8 @@ class Order(Base):
         Index("idx_state_expire", "state", "expire_at"),
         # 支付超时：WHERE state='PAYING' AND pay_deadline < NOW()
         Index("idx_state_paydeadline", "state", "pay_deadline"),
+        # 风控：同一地址在时间窗内的订单
+        Index("idx_orders_address", "address_hash", "created_at"),
     )
 
     def __repr__(self) -> str:

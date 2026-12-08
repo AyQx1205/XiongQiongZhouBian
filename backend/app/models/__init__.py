@@ -6,6 +6,7 @@
 
 from app.models.infra import IdempotencyKey
 from app.models.inventory import Inventory
+from app.models.limit import UserPurchaseStat
 from app.models.order import Order, OrderItem, OrderState
 from app.models.outbox import Outbox, OutboxStatus, ProcessedEvent
 from app.models.product import Product, ProductStatus, Sku
@@ -31,6 +32,7 @@ __all__ = [
     "ProductStatus",
     "Sku",
     "User",
+    "UserPurchaseStat",
     "VirtualCode",
     "VirtualCodePool",
     "VirtualDelivery",

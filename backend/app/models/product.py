@@ -13,7 +13,7 @@ from datetime import datetime
 from decimal import Decimal
 
 from sqlalchemy import Enum as SAEnum
-from sqlalchemy import ForeignKey, Index, Numeric, String, Text, Uuid, func
+from sqlalchemy import ForeignKey, Index, Integer, Numeric, String, Text, Uuid, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -43,6 +43,10 @@ class Product(Base):
         default=ProductStatus.ON_SALE,
         server_default=ProductStatus.ON_SALE.value,
     )
+    # 每人限购件数（按商品聚合所有 SKU）。NULL = 不限购。
+    # 放在商品而不是 SKU 上：限量手办的「每人 2 件」通常跨款式计算。
+    max_per_user: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
     created_at: Mapped[datetime] = mapped_column(
         server_default=func.now(), nullable=False
     )

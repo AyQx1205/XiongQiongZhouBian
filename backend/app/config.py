@@ -51,6 +51,13 @@ class Settings(BaseSettings):
     redeem_rate_limit: int = 10
     redeem_rate_window_seconds: int = 60
 
+    # 限购与地址风控（M4）
+    # 收货地址只存哈希；盐独立于其他密钥，便于单独轮换。
+    address_pepper: str = "dev-address-pepper"
+    # 同一地址关联的账号数达到该值即拒绝下单（人工审核入口后置）
+    risk_address_user_limit: int = 3
+    risk_address_window_days: int = 30
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
