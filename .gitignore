@@ -21,6 +21,10 @@ htmlcov/
 # 本地临时目录（沙箱、pip 解包、调试桩）
 .tmp/
 
+# 压测产物（数据与报告不入库，结论写在 docs/perf-load.md）
+backend/loadtest/data.json
+backend/loadtest/*.json
+
 # IDE
 .idea/
 .vscode/
