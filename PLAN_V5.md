@@ -238,10 +238,10 @@ processed_events(event_id CHAR(36) PK, consumer VARCHAR(64), processed_at DATETI
 | 迁移 | 表 | 类型 |
 |---|---|---|
 | 0005 | `outbox`、`processed_events` | 新增 |
-| 0006 | `users.role`、`admin_audit_log` | 修改 + 新增 |
-| 0007 | `virtual_codes`、`virtual_deliveries` | 新增 |
-| 0008 | `products.max_per_user`、`user_purchase_stats`、`risk_flags` | 修改 + 新增 |
-| 0009 | `products.kind`、`box_variants`、`box_draws` | 修改 + 新增 |
+| 0006 | `virtual_code_pools`、`virtual_codes`、`virtual_deliveries` | 新增 |
+| 0007 | `products.max_per_user`、`user_purchase_stats`、`orders.address_hash` | 修改 + 新增 |
+| 0008 | `products.kind`、`products.odds_version`、`box_variants`、`box_draws` | 修改 + 新增 |
+| 0009 | `users.role` | 修改 |
 
 规则：每个迁移必须带 `downgrade()`，并在 CI 里跑 `upgrade head → downgrade -1 → upgrade head`。
 
@@ -536,7 +536,8 @@ processed_events(event_id CHAR(36) PK, consumer VARCHAR(64), processed_at DATETI
 
 **验收结果**
 
-- `pytest -q`：**256 passed**（42 单元 + 214 集成），0 skipped。
+- `pytest -q`：**258 passed / 4 skipped**（42 单元 + 220 集成；含后续补做的
+  M2）。本地没起 RabbitMQ 时 4 个 broker 用例自动跳过，CI 里全绿。
 - 压测：200 并发抢 100 → 成交 100 / 拒绝 100 / 超卖 0，库存
   `0/100/0`；吞吐 96.6 req/s，p99 1.83s。读路径 10 并发 p50 29ms、
   p99 312ms。完整数据在 `docs/perf-load.md`。
