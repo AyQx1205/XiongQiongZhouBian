@@ -56,7 +56,9 @@ def _wait_running(container: str, *, running: bool, timeout: float = 60.0) -> bo
     return False
 
 
-def _wait_degraded(base_url: str, service: str, *, ok: bool, timeout: float = 60.0) -> bool:
+def _wait_degraded(
+    base_url: str, service: str, *, ok: bool, timeout: float = 60.0
+) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
         body = _get(f"{base_url}/health/degraded")[1].replace(" ", "")
@@ -91,7 +93,12 @@ def _ensure_exists(container: str, port: int, image: str) -> bool:
     if _running(container) or _docker("inspect", container).returncode == 0:
         return True
     result = _docker(
-        "run", "-d", "--name", container, "-p", f"127.0.0.1:{port}:{'5672' if 'rabbit' in container else '6379'}",
+        "run",
+        "-d",
+        "--name",
+        container,
+        "-p",
+        f"127.0.0.1:{port}:{'5672' if 'rabbit' in container else '6379'}",
         image,
     )
     if result.returncode != 0:
@@ -119,9 +126,7 @@ def main() -> int:
     service = "rabbitmq" if args.scenario == "rabbit-down" else "redis"
     container, port = TARGETS[service]
     image = (
-        "rabbitmq:3.13-management-alpine"
-        if service == "rabbitmq"
-        else "redis:7-alpine"
+        "rabbitmq:3.13-management-alpine" if service == "rabbitmq" else "redis:7-alpine"
     )
 
     if not args.skip_ensure and not _ensure_exists(container, port, image):
