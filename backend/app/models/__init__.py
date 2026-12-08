@@ -7,6 +7,7 @@
 from app.models.infra import IdempotencyKey
 from app.models.inventory import Inventory
 from app.models.order import Order, OrderItem, OrderState
+from app.models.outbox import Outbox, OutboxStatus, ProcessedEvent
 from app.models.product import Product, ProductStatus, Sku
 from app.models.user import User
 
@@ -16,6 +17,9 @@ __all__ = [
     "Order",
     "OrderItem",
     "OrderState",
+    "Outbox",
+    "OutboxStatus",
+    "ProcessedEvent",
     "Product",
     "ProductStatus",
     "Sku",
