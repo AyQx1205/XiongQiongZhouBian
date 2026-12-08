@@ -14,8 +14,8 @@
 import asyncio
 import logging
 from typing import Any
-from urllib.parse import urlparse
 
+import aio_pika
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
@@ -64,23 +64,19 @@ async def _check_migrations() -> str:
         return f"error: {type(exc).__name__}"
 
 
-def _rabbitmq_endpoint() -> tuple[str, int]:
-    parsed = urlparse(settings.rabbitmq_url)
-    return parsed.hostname or "localhost", parsed.port or 5672
-
-
 async def _check_rabbitmq() -> str:
-    """只为探活建一条 TCP 连接，不引 AMQP 客户端。
+    """真实 AMQP 握手，而不是 TCP 探测。
 
-    T13 接 outbox 时会换成 aio-pika 的 heartbeat 检测，那时才有必要
-    在连接层面判断「通道可用」。
+    **为什么不能用 TCP**：Docker Desktop 的端口代理在容器停止后仍然监听
+    宿主端口，`open_connection` 会成功——探活显示 ok，实际 broker 已经没了。
+    这比「探不到」更危险：告警不会触发，直到消息开始积压。
     """
-    host, port = _rabbitmq_endpoint()
     try:
         async with asyncio.timeout(_PROBE_TIMEOUT):
-            _, writer = await asyncio.open_connection(host, port)
-            writer.close()
-            await writer.wait_closed()
+            connection = await aio_pika.connect_robust(
+                settings.rabbitmq_url, timeout=_PROBE_TIMEOUT
+            )
+            await connection.close()
         return "ok"
     except Exception as exc:  # noqa: BLE001
         return f"error: {type(exc).__name__}"

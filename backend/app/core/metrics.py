@@ -38,7 +38,7 @@ from sqlalchemy import text
 from starlette.requests import Request
 from starlette.responses import Response
 
-from app.database import Base, SessionLocal
+from app.database import Base, SessionLocal, engine
 
 logger = logging.getLogger(__name__)
 
@@ -147,6 +147,12 @@ VIRTUAL_CODES_TOTAL = Counter(
     "虚拟道具兑换码流转数量",
     ["action"],
 )
+
+# 数据库连接池。`checked_out` 接近 `size + overflow` 时，请求会开始排队：
+# 这是「P99 突然变高但 CPU 不高」最常见的原因，必须在面板上可见。
+DB_POOL_CHECKED_OUT = Gauge("db_pool_checked_out", "SQLAlchemy 连接池当前借出的连接数")
+DB_POOL_SIZE = Gauge("db_pool_size", "SQLAlchemy 连接池常驻容量")
+DB_POOL_OVERFLOW = Gauge("db_pool_overflow", "SQLAlchemy 连接池已启用的溢出连接数")
 
 OUTBOX_COLLECT_ERRORS_TOTAL = Counter(
     "outbox_collect_errors_total",
@@ -266,6 +272,7 @@ async def metrics_endpoint(_: Request) -> Response:
     时间点对齐才有意义（否则面板上会出现「积压为 0 但刚投递成功」的错位）。
     """
     await refresh_outbox_pending()
+    refresh_db_pool()
     return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
 
 
@@ -307,6 +314,21 @@ def observe_consumer_event(queue: str, result: str) -> None:
 def observe_virtual_code(action: str, count: int = 1) -> None:
     """`action`: issued / redeemed。"""
     VIRTUAL_CODES_TOTAL.labels(action).inc(count)
+
+
+def refresh_db_pool() -> None:
+    """抓取时同步一次连接池状态。
+
+    纯内存读取（QueuePool 的计数器），不发 SQL。放在抓取路径而不是定时
+    线程：没有抓取就没有观测者，没必要空转。
+    """
+    pool = engine.pool
+    try:
+        DB_POOL_CHECKED_OUT.set(pool.checkedout())
+        DB_POOL_SIZE.set(pool.size())
+        DB_POOL_OVERFLOW.set(pool.overflow())
+    except Exception:  # noqa: BLE001 — 监控采集不能影响抓取
+        logger.warning("db pool metrics collection failed", exc_info=True)
 
 
 def sample(name: str, **labels: Any) -> float | None:

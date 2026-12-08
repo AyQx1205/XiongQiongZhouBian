@@ -45,6 +45,9 @@ async def test_metrics_endpoint_is_scrapeable(api):
     assert 'http_requests_total{method="GET",path="/health",status="200"}' in text_body
     assert "http_request_duration_seconds_bucket" in text_body
     assert "http_requests_in_progress" in text_body
+    # 连接池指标（M6）：抓取时同步一次，用来解释「P99 高但 CPU 低」
+    assert "db_pool_size" in text_body
+    assert "db_pool_checked_out" in text_body
 
 
 async def test_duration_histogram_has_200ms_bucket(api):
