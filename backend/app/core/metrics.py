@@ -131,6 +131,15 @@ OUTBOX_PUBLISHED_TOTAL = Counter(
     ["result"],
 )
 
+# 消费结果：ok / duplicate / failed / invalid。
+# `failed` 增长意味着消息进了 DLQ，必须告警；`duplicate` 增长是正常现象
+# （relay 至少一次投递），只要 handler 幂等就没有副作用。
+CONSUMER_EVENTS_TOTAL = Counter(
+    "consumer_events_total",
+    "事件消费结果",
+    ["queue", "result"],
+)
+
 OUTBOX_COLLECT_ERRORS_TOTAL = Counter(
     "outbox_collect_errors_total",
     "outbox 积压采集失败次数",
@@ -280,6 +289,11 @@ def observe_outbox_enqueued(event_type: str) -> None:
 def observe_outbox_published(result: str) -> None:
     """`result`: sent / retry / failed。"""
     OUTBOX_PUBLISHED_TOTAL.labels(result).inc()
+
+
+def observe_consumer_event(queue: str, result: str) -> None:
+    """`result`: ok / duplicate / failed / invalid。"""
+    CONSUMER_EVENTS_TOTAL.labels(queue, result).inc()
 
 
 def sample(name: str, **labels: Any) -> float | None:

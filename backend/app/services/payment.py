@@ -31,18 +31,21 @@ B 时钟」的隐性偏差——跨时区部署时表现为整批订单提前/�
 import logging
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
 from enum import Enum
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.events import Event, EventType
 from app.core.exceptions import ConflictError, NotFoundError
 from app.core.metrics import observe_stock_op
 from app.models.order import Order, OrderState
 from app.services.clock import db_now
 from app.services.inventory import StockResult, settle_stock
 from app.services.order import PAY_DEADLINE, OrderService
+from app.services.outbox import enqueue
 
 logger = logging.getLogger(__name__)
 
@@ -275,5 +278,35 @@ class PaymentService:
         # 与刚执行的 UPDATE 对齐，省一次 SELECT（同 `_reserve_once` 的做法）
         order.paid_at = paid_at
         observe_stock_op("settle", "ok")
+        # 事件与订单同事务：回滚则一起消失，提交则 relay 迟早投递。
+        # 放在库存结算之后——只有真正结算完成的支付才值得通知下游。
+        self._enqueue_order_paid(order, paid_at)
         logger.info("order paid order_no=%s", order_no)
         return order
+
+    def _enqueue_order_paid(self, order: Order, paid_at: datetime) -> None:
+        """支付成功事件。payload 只放消费者需要的字段，不放整张表。"""
+        enqueue(
+            self.session,
+            Event.create(
+                EventType.ORDER_PAID,
+                aggregate_type="order",
+                aggregate_id=order.order_no,
+                occurred_at=paid_at,
+                payload={
+                    "order_no": order.order_no,
+                    "user_id": str(order.user_id),
+                    "amount_total": str(order.amount_total),
+                    "paid_at": paid_at.isoformat(),
+                    "items": [
+                        {
+                            "sku_id": str(item.sku_id),
+                            "qty": item.qty,
+                            "price": str(item.price),
+                        }
+                        for item in order.items
+                    ],
+                },
+                headers={"source": "payment.settle"},
+            ),
+        )
